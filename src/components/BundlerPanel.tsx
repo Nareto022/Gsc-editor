@@ -1,41 +1,66 @@
 import React from 'react';
-import { Download, FolderOutput, Copy, Check } from 'lucide-react';
+import { Download, FolderOutput, Copy, Check, AlertTriangle, Archive } from 'lucide-react';
 import type { GscBundleResult } from '../engine/gsc/bundler';
-import { getPlutoniumSubfolder, type GscFile, type T6GameMode } from '../engine/gsc/templates';
+import { isProtectedT6BaseScript } from '../engine/gsc/t6Registry';
+import {
+  getClientScriptFolder,
+  type GscFile,
+  type T6ClientTarget,
+  type T6GameMode,
+} from '../engine/gsc/templates';
 
 interface BundlerPanelProps {
   files: GscFile[];
   gameMode: T6GameMode;
+  clientTarget: T6ClientTarget;
   minify: boolean;
   outputName: string;
   bundleResult: GscBundleResult;
   onChangeGameMode: (mode: T6GameMode) => void;
+  onChangeClientTarget: (client: T6ClientTarget) => void;
   onToggleIncludeFile: (fileId: string) => void;
   onToggleMinify: (minify: boolean) => void;
   onChangeOutputName: (name: string) => void;
   onExportFolder: () => void;
   onDownloadFile: () => void;
+  onDownloadModZip: () => void;
 }
 
 export const BundlerPanel: React.FC<BundlerPanelProps> = ({
   files,
   gameMode,
+  clientTarget,
   minify,
   outputName,
   bundleResult,
   onChangeGameMode,
+  onChangeClientTarget,
   onToggleIncludeFile,
   onToggleMinify,
   onChangeOutputName,
   onExportFolder,
   onDownloadFile,
+  onDownloadModZip,
 }) => {
   const [copied, setCopied] = React.useState(false);
+  const [copiedCmd, setCopiedCmd] = React.useState(false);
+
+  const normalizedOutputName = (outputName.trim() || 'main.gsc').toLowerCase().endsWith('.gsc')
+    ? outputName.trim() || 'main.gsc'
+    : `${outputName.trim()}.gsc`;
+  const isProtectedOutput = isProtectedT6BaseScript(normalizedOutputName);
+  const termuxCompileCmd = `gsc-tool -m comp -g t6 -s pc ${normalizedOutputName}`;
 
   const handleCopy = async () => {
     await navigator.clipboard.writeText(bundleResult.outputCode);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleCopyCmd = async () => {
+    await navigator.clipboard.writeText(termuxCompileCmd);
+    setCopiedCmd(true);
+    setTimeout(() => setCopiedCmd(false), 1800);
   };
 
   return (
@@ -49,9 +74,32 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
           </p>
         </div>
 
-        {/* Mode selector */}
+        {/* Client & Mode selector */}
         <div className="p-4 bg-[#111827] border border-[#1F2937] rounded-lg space-y-3">
-          <div className="text-xs font-medium text-[#D1D5DB]">Destino en Plutonium T6</div>
+          <div className="text-xs font-medium text-[#D1D5DB]">Cliente destino</div>
+          <div className="flex gap-1.5 p-1 bg-[#0B0F17] border border-[#1F2937] rounded-md">
+            {(
+              [
+                ['PLUTONIUM', 'Plutonium T6 (PC)'],
+                ['T6_REQUIEM', 'T6Requiem 2.4.1 (Android)'],
+              ] as Array<[T6ClientTarget, string]>
+            ).map(([client, label]) => (
+              <button
+                key={client}
+                type="button"
+                onClick={() => onChangeClientTarget(client)}
+                className={`flex-1 px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
+                  clientTarget === client
+                    ? 'bg-[#F97316] text-[#0B0F17]'
+                    : 'text-[#9CA3AF] hover:text-[#F9FAFB]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="text-xs font-medium text-[#D1D5DB] pt-1">Modo de juego</div>
           <div className="flex gap-1.5 p-1 bg-[#0B0F17] border border-[#1F2937] rounded-md">
             {(
               [
@@ -65,7 +113,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
                 onClick={() => onChangeGameMode(mode)}
                 className={`flex-1 px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
                   gameMode === mode
-                    ? 'bg-[#F97316] text-[#0B0F17]'
+                    ? 'bg-[#38BDF8] text-[#0B0F17]'
                     : 'text-[#9CA3AF] hover:text-[#F9FAFB]'
                 }`}
               >
@@ -124,9 +172,25 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
               type="text"
               value={outputName}
               onChange={(e) => onChangeOutputName(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono bg-[#0B0F17] border border-[#374151] rounded-md text-[#F9FAFB] focus:outline-none focus:border-[#F97316]"
+              className={`w-full px-3 py-2 text-sm font-mono bg-[#0B0F17] border rounded-md text-[#F9FAFB] focus:outline-none ${
+                isProtectedOutput
+                  ? 'border-[#DC2626] focus:border-[#DC2626]'
+                  : 'border-[#374151] focus:border-[#F97316]'
+              }`}
             />
           </label>
+
+          {isProtectedOutput && (
+            <div className="flex items-start gap-2.5 p-3 bg-[#DC2626]/10 border border-[#DC2626]/40 rounded-md text-xs text-[#FCA5A5]">
+              <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+              <div>
+                <strong className="text-[#FECACA]">¡No sobrescribas {normalizedOutputName}!</strong>{' '}
+                Reemplazar archivos base como <code className="text-[#F9FAFB]">_hud_util.gsc</code> provoca{' '}
+                <code className="text-[#F9FAFB]">unhandled error for opcode 83</code> en T6Requiem. Usa un nombre propio como{' '}
+                <code className="text-[#F9FAFB]">mi_menu.gsc</code>.
+              </div>
+            </div>
+          )}
 
           <div className="text-xs font-mono text-[#38BDF8] tabular-nums">
             {bundleResult.originalCharCount} B → {bundleResult.finalCharCount} B · {bundleResult.uniqueIncludesCount} #includes únicos
@@ -151,12 +215,45 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
             </button>
           </div>
 
-          <p className="text-xs text-[#9CA3AF] leading-relaxed">
-            Ruta en Plutonium T6 (PC):{' '}
-            <code className="text-[#E5E7EB]">
-              %localappdata%\Plutonium\storage\t6\{getPlutoniumSubfolder(gameMode)}\
-            </code>
-          </p>
+          <button
+            type="button"
+            onClick={onDownloadModZip}
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-[#0B0F17] bg-[#38BDF8] hover:bg-[#0EA5E9] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Archive className="w-4 h-4" />
+            Exportar Paquete Mod T6 (.zip con {gameMode === 'MULTIPLAYER' ? 'scripts/mp' : 'scripts/zm'})
+          </button>
+
+          <div className="space-y-2 pt-1 border-t border-[#1F2937]">
+            <p className="text-xs text-[#9CA3AF] leading-relaxed">
+              Carpeta destino ({clientTarget === 'T6_REQUIEM' ? 'T6Requiem 2.4.1' : 'Plutonium T6'}):{' '}
+              <code className="text-[#E5E7EB]">{getClientScriptFolder(clientTarget, gameMode)}</code>
+            </p>
+
+            {clientTarget === 'T6_REQUIEM' && (
+              <div className="p-3 bg-[#0B0F17] border border-[#1F2937] rounded-md space-y-2 text-xs">
+                <div className="text-[#FBBF24] font-medium">
+                  Requisito T6Requiem 2.4.1 (evitar opcode 83):
+                </div>
+                <p className="text-[#9CA3AF] leading-relaxed">
+                  T6Requiem lee bytecode compilado (no texto plano) y no admite{' '}
+                  <code className="text-[#E5E7EB]">fast_restart</code> tras inyectar scripts. Compila este archivo en Termux con{' '}
+                  <code className="text-[#E5E7EB]">gsc-tool</code> antes de copiarlo y reinicia la partida desde el menú principal:
+                </p>
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#111827] border border-[#374151] rounded font-mono text-[11px] text-[#38BDF8]">
+                  <span className="truncate">{termuxCompileCmd}</span>
+                  <button
+                    type="button"
+                    onClick={handleCopyCmd}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] rounded shrink-0 cursor-pointer"
+                  >
+                    {copiedCmd ? <Check className="w-3 h-3 text-[#16A34A]" /> : <Copy className="w-3 h-3" />}
+                    {copiedCmd ? 'Copiado' : 'Copiar'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -164,7 +261,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
       <div className="lg:col-span-7 bg-[#111827] border border-[#1F2937] rounded-lg overflow-hidden">
         <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#1F2937]">
           <span className="text-xs font-mono text-[#D1D5DB]">
-            Vista previa · {outputName || 'main.gsc'}
+            Vista previa · {normalizedOutputName}
           </span>
           <button
             type="button"

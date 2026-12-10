@@ -1,4 +1,9 @@
-import { createMultiplayerTemplate, createZombiesTemplate } from '../engine/gsc/templates';
+import {
+  createMultiplayerTemplate,
+  createOpcode83BrokenExample,
+  createT6RequiemExampleTemplate,
+  createZombiesTemplate,
+} from '../engine/gsc/templates';
 import { ANDROID_FILES_CORE, type AndroidProjectFile } from './androidFilesPart1';
 import { ANDROID_FILES_ENGINE } from './androidFilesPart2';
 
@@ -8,6 +13,8 @@ function escapeTripleQuoteKotlin(src: string): string {
 
 const mpTpl = createMultiplayerTemplate();
 const zmTpl = createZombiesTemplate();
+const t6rTpl = createT6RequiemExampleTemplate();
+const opcodeDemoTpl = createOpcode83BrokenExample();
 
 export const ANDROID_FILES_APP: AndroidProjectFile[] = [
   {
@@ -21,6 +28,18 @@ import java.util.UUID
 enum class T6GameMode(val label: String, val plutoniumSubfolder: String) {
     MULTIPLAYER("Multiplayer / Bots", "scripts/mp"),
     ZOMBIES("Zombies", "scripts/zm")
+}
+
+enum class T6ClientTarget(val label: String) {
+    PLUTONIUM("Plutonium T6 (PC)"),
+    T6_REQUIEM("T6Requiem 2.4.1 (Android)");
+
+    fun targetFolder(mode: T6GameMode): String {
+        return when (this) {
+            PLUTONIUM -> "%localappdata%\\\\Plutonium\\\\storage\\\\t6\\\\\${mode.plutoniumSubfolder.replace('/', '\\\\')}\\\\"
+            T6_REQUIEM -> "t6r/data/\${mode.plutoniumSubfolder}/"
+        }
+    }
 }
 
 data class GscFile(
@@ -48,6 +67,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import com.t6gsc.studio.data.model.T6GameMode
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 object SafExporter {
 
@@ -68,11 +90,27 @@ object SafExporter {
             val rawName = doc?.name ?: "importado.gsc"
             val fileName = if (rawName.endsWith(".gsc", ignoreCase = true)) rawName else "$rawName.gsc"
 
-            val content = context.contentResolver.openInputStream(fileUri)?.use { input ->
-                input.bufferedReader(Charsets.UTF_8).readText()
+            val bytes = context.contentResolver.openInputStream(fileUri)?.use { input ->
+                input.readBytes()
             } ?: error("No se pudo leer el archivo seleccionado.")
 
-            fileName to content
+            val isT6Compiled = bytes.size >= 4 &&
+                bytes[0] == 0x80.toByte() &&
+                bytes[1] == 0x47.toByte() &&
+                bytes[2] == 0x53.toByte() &&
+                bytes[3] == 0x43.toByte()
+            val isGscBin = bytes.size >= 4 &&
+                bytes[0] == 0x47.toByte() &&
+                bytes[1] == 0x53.toByte() &&
+                bytes[2] == 0x43.toByte() &&
+                bytes[3] == 0x00.toByte()
+            val hasNullBytes = bytes.take(512).any { it == 0.toByte() }
+
+            if (isT6Compiled || isGscBin || hasNullBytes) {
+                error("'$fileName' es bytecode GSC ya compilado. Descompílalo antes con: gsc-tool -m decomp -g t6 -s pc $fileName")
+            }
+
+            fileName to bytes.toString(Charsets.UTF_8)
         }
     }
 
@@ -86,11 +124,7 @@ object SafExporter {
             val folder = DocumentFile.fromTreeUri(context, treeUri)
                 ?: error("No se pudo acceder a la carpeta seleccionada.")
 
-            val fileName = if (rawFileName.endsWith(".gsc", ignoreCase = true)) {
-                rawFileName.trim()
-            } else {
-                "\${rawFileName.trim().ifEmpty { "main" }}.gsc"
-            }
+            val fileName = normalizeGscName(rawFileName)
 
             folder.findFile(fileName)?.delete()
 
@@ -104,6 +138,110 @@ object SafExporter {
 
             "\${folder.name ?: "Carpeta"}/$fileName"
         }
+    }
+
+    fun exportGameModStructure(
+        context: Context,
+        treeUri: Uri,
+        gameMode: T6GameMode,
+        rawFileName: String,
+        content: String
+    ): Result<String> {
+        return runCatching {
+            val rootFolder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+
+            val scriptsDir = rootFolder.findFile("scripts")?.takeIf { it.isDirectory }
+                ?: rootFolder.createDirectory("scripts")
+                ?: error("No se pudo crear la carpeta 'scripts'.")
+
+            val modeDirName = if (gameMode == T6GameMode.MULTIPLAYER) "mp" else "zm"
+            val modeDir = scriptsDir.findFile(modeDirName)?.takeIf { it.isDirectory }
+                ?: scriptsDir.createDirectory(modeDirName)
+                ?: error("No se pudo crear la carpeta 'scripts/$modeDirName'.")
+
+            val fileName = normalizeGscName(rawFileName)
+            modeDir.findFile(fileName)?.delete()
+
+            val targetFile = modeDir.createFile("application/octet-stream", fileName)
+                ?: error("No se pudo crear '$fileName' dentro de scripts/$modeDirName.")
+
+            context.contentResolver.openOutputStream(targetFile.uri, "wt")?.use { stream ->
+                stream.write(content.toByteArray(Charsets.UTF_8))
+                stream.flush()
+            } ?: error("No se pudo abrir el flujo de escritura.")
+
+            "\${rootFolder.name ?: "Juego"}/scripts/$modeDirName/$fileName"
+        }
+    }
+
+    fun exportModZip(
+        context: Context,
+        treeUri: Uri,
+        projectName: String,
+        gameMode: T6GameMode,
+        rawFileName: String,
+        content: String
+    ): Result<String> {
+        return runCatching {
+            val folder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+
+            val fileName = normalizeGscName(rawFileName)
+            val baseName = fileName.removeSuffix(".gsc").removeSuffix(".GSC")
+            val zipName = "\${baseName}_T6_Mod.zip"
+            val subfolder = gameMode.plutoniumSubfolder
+            val scriptPath = "$subfolder/$fileName"
+
+            val modJson = """
+                {
+                  "name": "\${projectName.ifBlank { baseName }.replace("\\"", "'")}",
+                  "author": "T6 GSC Studio",
+                  "description": "Mod Menu T6 (\${gameMode.label}) para partidas privadas.",
+                  "version": "1.0"
+                }
+            """.trimIndent()
+
+            val compileSh = """
+                #!/usr/bin/env bash
+                gsc-tool -m comp -g t6 -s pc "$scriptPath"
+            """.trimIndent() + "\\n"
+
+            val readme = """
+                MOD PACK T6 - $baseName
+                Script: $scriptPath
+                1) Plutonium T6 (PC): copia '$subfolder' en storage/t6/ o mods/$baseName/.
+                2) T6Requiem 2.4.1 (Android): compila primero en Termux con:
+                   gsc-tool -m comp -g t6 -s pc "$scriptPath"
+                   y copia el .gsc compilado a t6r/data/$subfolder/$fileName (sin usar fast_restart).
+            """.trimIndent() + "\\n"
+
+            folder.findFile(zipName)?.delete()
+            val targetZip = folder.createFile("application/zip", zipName)
+                ?: error("No se pudo crear '$zipName' en la carpeta elegida.")
+
+            context.contentResolver.openOutputStream(targetZip.uri, "w")?.use { out ->
+                ZipOutputStream(out).use { zos ->
+                    writeZipEntry(zos, scriptPath, content)
+                    writeZipEntry(zos, "mod.json", modJson)
+                    writeZipEntry(zos, "compilar_t6r.sh", compileSh)
+                    writeZipEntry(zos, "LEEME_INSTALACION.txt", readme)
+                }
+            } ?: error("No se pudo escribir el archivo ZIP.")
+
+            "\${folder.name ?: "Carpeta"}/$zipName"
+        }
+    }
+
+    private fun writeZipEntry(zos: ZipOutputStream, path: String, content: String) {
+        zos.putNextEntry(ZipEntry(path))
+        zos.write(content.toByteArray(Charsets.UTF_8))
+        zos.closeEntry()
+    }
+
+    private fun normalizeGscName(rawFileName: String): String {
+        val trimmed = rawFileName.trim().ifEmpty { "mi_menu" }
+        return if (trimmed.endsWith(".gsc", ignoreCase = true)) trimmed else "$trimmed.gsc"
     }
 }
 `,
@@ -227,7 +365,7 @@ data class T6MenuTemplate(
 object T6MenuTemplates {
 
     val allTemplates: List<T6MenuTemplate> by lazy {
-        listOf(multiplayerBaseTemplate(), zombiesBaseTemplate())
+        listOf(multiplayerBaseTemplate(), zombiesBaseTemplate(), t6RequiemExampleTemplate())
     }
 
     fun multiplayerBaseTemplate(): T6MenuTemplate {
@@ -294,6 +432,50 @@ ${escapeTripleQuoteKotlin(zmTpl.project.files[1].content)}
                 name = "T6 Zombies Mod Menu",
                 gameMode = T6GameMode.ZOMBIES,
                 files = listOf(zmMain, zmHudAndOptions)
+            )
+        )
+    }
+
+    fun t6RequiemExampleTemplate(): T6MenuTemplate {
+        val safeFile = GscFile(
+            name = "t6r_ejemplo_menu.gsc",
+            isEntryPoint = true,
+            content = """
+${escapeTripleQuoteKotlin(t6rTpl.project.files[0].content)}
+            """.trimIndent()
+        )
+
+        return T6MenuTemplate(
+            id = "t6_requiem_safe_example",
+            title = "Ejemplo Seguro T6Requiem 2.4.1 (Sin Opcode 83)",
+            subtitle = "Menú ligero en un archivo propio (t6r_ejemplo_menu.gsc) listo para compilar con gsc-tool.",
+            controlsSummary = "Abrir: Apuntar + Cuchillo | Mover: Cruceta Arriba/Abajo | Elegir: Usar | Cerrar: Cuchillo",
+            project = GscProject(
+                name = "T6Requiem Safe Example",
+                gameMode = T6GameMode.MULTIPLAYER,
+                files = listOf(safeFile)
+            )
+        )
+    }
+
+    fun opcode83BrokenExample(): T6MenuTemplate {
+        val brokenFile = GscFile(
+            name = "_hud_util.gsc",
+            isEntryPoint = true,
+            content = """
+${escapeTripleQuoteKotlin(opcodeDemoTpl.project.files[0].content)}
+            """.trimIndent()
+        )
+
+        return T6MenuTemplate(
+            id = "t6_opcode83_demo",
+            title = "Ejemplo con Fallo Opcode 83 (Demo Validador)",
+            subtitle = "Simula _hud_util.gsc, #using_animtree, || largo e #include faltante.",
+            controlsSummary = "Demo diagnóstica en el Validador",
+            project = GscProject(
+                name = "Demo Error Opcode 83",
+                gameMode = T6GameMode.MULTIPLAYER,
+                files = listOf(brokenFile)
             )
         )
     }
@@ -431,6 +613,7 @@ import androidx.lifecycle.ViewModel
 import com.t6gsc.studio.data.export.SafExporter
 import com.t6gsc.studio.data.model.GscFile
 import com.t6gsc.studio.data.model.GscProject
+import com.t6gsc.studio.data.model.T6ClientTarget
 import com.t6gsc.studio.data.model.T6GameMode
 import com.t6gsc.studio.engine.gsc.autocomplete.AutocompleteSuggestion
 import com.t6gsc.studio.engine.gsc.autocomplete.GscAutocompleteEngine
@@ -442,6 +625,7 @@ import com.t6gsc.studio.engine.gsc.templates.T6OptionGenerator
 import com.t6gsc.studio.engine.gsc.templates.T6OptionKind
 import com.t6gsc.studio.engine.gsc.validator.GscValidationReport
 import com.t6gsc.studio.engine.gsc.validator.GscValidator
+import com.t6gsc.studio.engine.gsc.validator.T6BuiltinRegistry
 import com.t6gsc.studio.engine.gsc.validator.ValidationIssue
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -464,7 +648,8 @@ data class StudioUiState(
     val autocompletePrefix: String = "",
     val suggestions: List<AutocompleteSuggestion> = emptyList(),
     val bundleMinify: Boolean = false,
-    val bundleOutputName: String = "main.gsc",
+    val clientTarget: T6ClientTarget = T6ClientTarget.T6_REQUIEM,
+    val bundleOutputName: String = "mi_menu.gsc",
     val bundleResult: GscBundleResult = GscBundleResult("", emptyList(), 0, 0, 0),
     val exportFolderUri: Uri? = null,
     val exportFolderName: String? = null,
@@ -749,6 +934,10 @@ class StudioViewModel : ViewModel() {
         }
     }
 
+    fun setClientTarget(target: T6ClientTarget) {
+        _uiState.update { it.copy(clientTarget = target) }
+    }
+
     fun setExportFolder(context: Context, treeUri: Uri) {
         val folderName = SafExporter.persistFolderPermission(context, treeUri)
         _uiState.update {
@@ -782,15 +971,89 @@ class StudioViewModel : ViewModel() {
         )
 
         result.onSuccess { exportedPath ->
+            val msg = if (T6BuiltinRegistry.isProtectedBaseScript(state.bundleOutputName)) {
+                "Exportado en $exportedPath (Aviso: renombrar para no sobrescribir script base)."
+            } else {
+                "Exportado correctamente: $exportedPath"
+            }
             _uiState.update {
                 it.copy(
                     bundleResult = bundle,
-                    statusMessage = "Exportado correctamente: $exportedPath"
+                    statusMessage = msg
                 )
             }
         }.onFailure { err ->
             _uiState.update {
                 it.copy(statusMessage = "Error al exportar: \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun exportToGameStructure(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona la carpeta raíz del juego o mods.") }
+            return
+        }
+
+        val bundle = bundler.bundle(state.project.files, state.bundleMinify)
+        if (bundle.outputCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para empaquetar.") }
+            return
+        }
+
+        SafExporter.exportGameModStructure(
+            context = context,
+            treeUri = uri,
+            gameMode = state.project.gameMode,
+            rawFileName = state.bundleOutputName,
+            content = bundle.outputCode
+        ).onSuccess { exportedPath ->
+            val msg = if (T6BuiltinRegistry.isProtectedBaseScript(state.bundleOutputName)) {
+                "Guardado en $exportedPath (Aviso: renombra el archivo para evitar opcode 83)."
+            } else {
+                "Mod exportado en estructura del juego: $exportedPath"
+            }
+            _uiState.update { it.copy(bundleResult = bundle, statusMessage = msg) }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al exportar mod: \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun exportModZip(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta de destino.") }
+            return
+        }
+
+        val bundle = bundler.bundle(state.project.files, state.bundleMinify)
+        if (bundle.outputCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para empaquetar.") }
+            return
+        }
+
+        SafExporter.exportModZip(
+            context = context,
+            treeUri = uri,
+            projectName = state.project.name,
+            gameMode = state.project.gameMode,
+            rawFileName = state.bundleOutputName,
+            content = bundle.outputCode
+        ).onSuccess { zipPath ->
+            _uiState.update {
+                it.copy(
+                    bundleResult = bundle,
+                    statusMessage = "Paquete Mod T6 (.zip) exportado: $zipPath"
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al crear ZIP: \${err.localizedMessage ?: "desconocido"}")
             }
         }
     }
@@ -810,7 +1073,29 @@ class StudioViewModel : ViewModel() {
                 editorValue = TextFieldValue(firstFile.content),
                 reportsByFile = reports,
                 bundleResult = bundle,
+                clientTarget = if (template.id == "t6_requiem_safe_example") T6ClientTarget.T6_REQUIEM else it.clientTarget,
+                bundleOutputName = if (template.id == "t6_requiem_safe_example") "t6r_ejemplo_menu.gsc" else it.bundleOutputName,
                 statusMessage = "Plantilla '\${template.title}' cargada en el editor."
+            )
+        }
+    }
+
+    fun loadTemplateToValidator(template: T6MenuTemplate) {
+        val freshFiles = template.project.files.map { it.copy() }
+        val newProject = template.project.copy(files = freshFiles)
+        val firstFile = freshFiles.first()
+        val reports = validateAllFiles(newProject)
+        val bundle = bundler.bundle(freshFiles, _uiState.value.bundleMinify)
+
+        _uiState.update {
+            it.copy(
+                selectedTab = StudioTab.VALIDATOR,
+                project = newProject,
+                activeFileId = firstFile.id,
+                editorValue = TextFieldValue(firstFile.content),
+                reportsByFile = reports,
+                bundleResult = bundle,
+                statusMessage = "Demo '\${template.title}' abierta en el Validador."
             )
         }
     }
@@ -1552,13 +1837,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -1567,12 +1856,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.t6gsc.studio.data.model.T6ClientTarget
 import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.engine.gsc.validator.T6BuiltinRegistry
 import com.t6gsc.studio.ui.theme.T6Colors
 import com.t6gsc.studio.ui.viewmodel.StudioUiState
 import com.t6gsc.studio.ui.viewmodel.StudioViewModel
@@ -1583,7 +1876,13 @@ fun BundlerExportScreen(
     viewModel: StudioViewModel
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scrollState = rememberScrollState()
+    val cleanFileName = state.bundleOutputName.trim().ifEmpty { "mi_menu.gsc" }.let {
+        if (it.endsWith(".gsc", ignoreCase = true)) it else "$it.gsc"
+    }
+    val isProtectedOutput = T6BuiltinRegistry.isProtectedBaseScript(cleanFileName)
+    val termuxCmd = "gsc-tool -m comp -g t6 -s pc $cleanFileName"
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -1607,6 +1906,17 @@ fun BundlerExportScreen(
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
+
+        Text(text = "Cliente destino:", color = T6Colors.TextMuted, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            T6ClientTarget.entries.forEach { target ->
+                FilterChip(
+                    selected = state.clientTarget == target,
+                    onClick = { viewModel.setClientTarget(target) },
+                    label = { Text(target.label, fontSize = 11.sp) }
+                )
+            }
+        }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             T6GameMode.entries.forEach { mode ->
@@ -1688,9 +1998,29 @@ fun BundlerExportScreen(
                     value = state.bundleOutputName,
                     onValueChange = { viewModel.setBundleOutputName(it) },
                     label = { Text("Nombre del archivo final (.gsc)") },
+                    isError = isProtectedOutput,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                if (isProtectedOutput) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(T6Colors.ErrorRed.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                            .border(1.dp, T6Colors.ErrorRed.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .padding(10.dp)
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = T6Colors.ErrorRed, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "No sobrescribas '$cleanFileName' (como _hud_util.gsc); provoca 'opcode 83' en T6Requiem. Usa un nombre propio como mi_menu.gsc.",
+                            color = T6Colors.ErrorRed,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
 
                 Text(
                     text = "Tamaño: \${state.bundleResult.originalCharCount} -> \${state.bundleResult.finalCharCount} bytes • \${state.bundleResult.uniqueIncludesCount} #includes únicos",
@@ -1735,12 +2065,68 @@ fun BundlerExportScreen(
                     }
                 }
 
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = { viewModel.exportToGameStructure(context) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("En \${state.project.gameMode.plutoniumSubfolder}", fontSize = 11.sp)
+                    }
+
+                    Button(
+                        onClick = { viewModel.exportModZip(context) },
+                        colors = ButtonDefaults.buttonColors(containerColor = T6Colors.AccentCyan),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Inventory2, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Mod T6 (.zip)", fontSize = 11.sp)
+                    }
+                }
+
                 Text(
-                    text = "Plutonium T6 (PC): copia el archivo exportado dentro de " +
-                        "%localappdata%\\\\Plutonium\\\\storage\\\\t6\\\\\${state.project.gameMode.plutoniumSubfolder}\\\\",
+                    text = "Ruta en \${state.clientTarget.label}: \${state.clientTarget.targetFolder(state.project.gameMode)}",
                     color = T6Colors.TextMuted,
                     fontSize = 11.sp
                 )
+
+                if (state.clientTarget == T6ClientTarget.T6_REQUIEM) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(T6Colors.EditorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, T6Colors.Border, RoundedCornerShape(8.dp))
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = "T6Requiem 2.4.1 (evitar opcode 83): compila el .gsc en Termux antes de copiarlo y evita fast_restart.",
+                            color = T6Colors.WarningAmber,
+                            fontSize = 11.sp
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = termuxCmd,
+                                color = T6Colors.AccentCyan,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { clipboard.setText(AnnotatedString(termuxCmd)) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Copiar comando", tint = T6Colors.TextPrimary, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1785,6 +2171,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -1795,6 +2182,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -1810,6 +2198,8 @@ import com.t6gsc.studio.ui.viewmodel.StudioViewModel
 @Composable
 fun TemplatesScreen(viewModel: StudioViewModel) {
     val templates = T6MenuTemplates.allTemplates
+    val brokenDemo = T6MenuTemplates.opcode83BrokenExample()
+    val safeExample = T6MenuTemplates.t6RequiemExampleTemplate()
 
     Column(
         modifier = Modifier
@@ -1818,13 +2208,13 @@ fun TemplatesScreen(viewModel: StudioViewModel) {
             .padding(12.dp)
     ) {
         Text(
-            text = "Plantillas Mod Menú T6",
+            text = "Plantillas y Ejemplos T6",
             color = T6Colors.TextPrimary,
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Pensadas para partidas privadas, bots o Zombies local en Plutonium T6.",
+            text = "Bases listas para partidas privadas, bots, Zombies o T6Requiem 2.4.1.",
             color = T6Colors.TextMuted,
             fontSize = 12.sp
         )
@@ -1873,6 +2263,54 @@ fun TemplatesScreen(viewModel: StudioViewModel) {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Cargar plantilla en el editor")
+                        }
+                    }
+                }
+            }
+
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = T6Colors.Surface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, T6Colors.WarningAmber.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Ejemplo diagnóstico: Evitar 'opcode 83' (T6Requiem 2.4.1)",
+                            color = T6Colors.WarningAmber,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Prueba el ejemplo con errores (_hud_util.gsc, #using_animtree, || largos e #include faltante) en el Validador o carga la versión segura.",
+                            color = T6Colors.TextPrimary,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = "1) Usa nombre propio (t6r_ejemplo_menu.gsc)\\n2) Compila en Termux: gsc-tool -m comp -g t6 -s pc\\n3) Copia a t6r/data/scripts/mp/ (sin fast_restart)",
+                            color = T6Colors.AccentCyan,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = { viewModel.loadTemplateToValidator(brokenDemo) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Probar fallo", fontSize = 12.sp)
+                            }
+                            Button(
+                                onClick = { viewModel.loadTemplate(safeExample) },
+                                colors = ButtonDefaults.buttonColors(containerColor = T6Colors.SuccessGreen),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Ejemplo seguro", fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -2122,6 +2560,37 @@ class GscEngineTest {
             val totalErrors = reports.values.sumOf { it.errorCount }
             assertEquals("La plantilla \${tpl.id} tuvo errores: \${reports.values.flatMap { it.issues }}", 0, totalErrors)
         }
+    }
+
+    @Test
+    fun \`validador bloquea sobrescritura de _hud_util y alerta condiciones OR largas\`() {
+        val code = """
+            init()
+            {
+                if(a == 1 || b == 2 || c == 3 || d == 4)
+                {
+                    self iPrintLn("test");
+                }
+            }
+        """.trimIndent()
+
+        val report = validator.validate("_hud_util.gsc", code)
+        val codes = report.issues.map { it.code }
+        assertTrue("Debe bloquear conflicto de script base", "STOCK_SCRIPT_CONFLICT" in codes)
+        assertTrue("Debe advertir operadores OR encadenados", "T6_CHAINED_OR_RISK" in codes)
+    }
+
+    @Test
+    fun \`ejemplo opcode 83 detecta conflicto base, animtree, include y punto y coma\`() {
+        val demo = T6MenuTemplates.opcode83BrokenExample()
+        val file = demo.project.files.first()
+        val report = validator.validate(file.name, file.content, isEntryFile = file.isEntryPoint)
+        val codes = report.issues.map { it.code }
+        assertTrue("STOCK_SCRIPT_CONFLICT" in codes)
+        assertTrue("T6_REQUIEM_ANIMTREE_RISK" in codes)
+        assertTrue("MISSING_INCLUDE" in codes)
+        assertTrue("MISSING_SEMICOLON" in codes)
+        assertTrue("T6_CHAINED_OR_RISK" in codes)
     }
 }
 `,

@@ -25,6 +25,7 @@ interface GscCodeEditorProps {
   onAddFile: (name: string) => void;
   onDeleteFile: (id: string) => void;
   onImportFile: (name: string, content: string) => void;
+  onNotify?: (message: string) => void;
   onChangeCode: (content: string, cursor: number) => void;
   onApplySuggestion: (suggestion: AutocompleteSuggestion) => void;
   onInsertOption: (addLine: string, fnBody: string) => void;
@@ -71,6 +72,7 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
   onAddFile,
   onDeleteFile,
   onImportFile,
+  onNotify,
   onChangeCode,
   onApplySuggestion,
   onInsertOption,
@@ -193,17 +195,39 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
     });
   };
 
-  const handleImportChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImportChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        onImportFile(file.name, reader.result);
-      }
-    };
-    reader.readAsText(file);
     e.target.value = '';
+    if (!file) return;
+    try {
+      const buffer = await file.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      const isT6Magic =
+        bytes.length >= 4 &&
+        bytes[0] === 0x80 &&
+        bytes[1] === 0x47 &&
+        bytes[2] === 0x53 &&
+        bytes[3] === 0x43;
+      const isGscBinMagic =
+        bytes.length >= 4 &&
+        bytes[0] === 0x47 &&
+        bytes[1] === 0x53 &&
+        bytes[2] === 0x43 &&
+        bytes[3] === 0x00;
+      const hasNullBytes = bytes.slice(0, 512).some((b) => b === 0);
+
+      if (isT6Magic || isGscBinMagic || hasNullBytes) {
+        onNotify?.(
+          `'${file.name}' es bytecode GSC ya compilado. Descompílalo primero con: gsc-tool -m decomp -g t6 -s pc ${file.name}`
+        );
+        return;
+      }
+
+      const decoded = new TextDecoder('utf-8').decode(bytes);
+      onImportFile(file.name, decoded);
+    } catch {
+      onNotify?.(`No se pudo leer el archivo '${file.name}'.`);
+    }
   };
 
   const quickTokens = ['{', '}', '(', ')', ';', '\\', '::', 'self ', 'thread ', 'wait 0.05;'];

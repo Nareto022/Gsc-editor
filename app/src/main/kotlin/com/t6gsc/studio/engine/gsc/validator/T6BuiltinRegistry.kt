@@ -68,6 +68,11 @@ object T6BuiltinRegistry {
         "showelem" to listOf("maps\\mp\\gametypes\\_hud_util"),
         "updatebar" to listOf("maps\\mp\\gametypes\\_hud_util"),
 
+        "hintmessage" to listOf("maps\\mp\\gametypes\\_hud_message"),
+        "notifymessage" to listOf("maps\\mp\\gametypes\\_hud_message"),
+        "oldnotifymessage" to listOf("maps\\mp\\gametypes\\_hud_message"),
+        "playercardsplashnotify" to listOf("maps\\mp\\gametypes\\_hud_message"),
+
         "is_player_valid" to listOf("maps\\mp\\zombies\\_zm_utility"),
         "wait_network_frame" to listOf("maps\\mp\\zombies\\_zm_utility"),
         "get_round_enemy_array" to listOf("maps\\mp\\zombies\\_zm_utility"),
@@ -80,6 +85,20 @@ object T6BuiltinRegistry {
         "add_to_player_score" to listOf("maps\\mp\\zombies\\_zm_score"),
         "minus_to_player_score" to listOf("maps\\mp\\zombies\\_zm_score")
     )
+
+    val protectedBaseScripts: Set<String> = setOf(
+        "_hud_util.gsc",
+        "_hud_message.gsc",
+        "_utility.gsc",
+        "_zm_utility.gsc",
+        "_rank.gsc",
+        "utility.gsc"
+    )
+
+    fun isProtectedBaseScript(fileName: String): Boolean {
+        val base = fileName.trim().substringAfterLast('/').substringAfterLast('\\').lowercase()
+        return base in protectedBaseScripts
+    }
 
     fun isKnownFunction(name: String): Boolean {
         val lower = name.lowercase()

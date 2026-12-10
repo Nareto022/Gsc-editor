@@ -1,6 +1,7 @@
 import { tokenizeGsc } from './lexer';
 import { parseGsc, type GscParseResult } from './parser';
 import {
+  isProtectedT6BaseScript,
   normalizeIncludePath,
   T6_ENGINE_BUILTINS,
   T6_INCLUDE_REQUIRED_FUNCTIONS,
@@ -33,6 +34,18 @@ export function validateGscFile(
   isEntryFile = false
 ): GscValidationReport {
   const issues: ValidationIssue[] = [];
+
+  if (isProtectedT6BaseScript(fileName)) {
+    issues.push({
+      fileName,
+      severity: 'ERROR',
+      code: 'STOCK_SCRIPT_CONFLICT',
+      message: `El nombre '${fileName}' sobrescribe un script nativo de Black Ops II y puede causar 'unhandled error for opcode 83' en T6Requiem.`,
+      line: 1,
+      column: 1,
+      suggestion: "Renombra el archivo a un nombre propio (ej. 'mi_menu.gsc' o 'main.gsc') en lugar de reemplazar '_hud_util.gsc' u otro script del juego.",
+    });
+  }
 
   const lexResult = tokenizeGsc(source);
   for (const err of lexResult.errors) {
@@ -151,6 +164,34 @@ export function validateGscFile(
       });
     }
   }
+
+  const lines = source.split(/\r?\n/);
+  lines.forEach((lineText, idx) => {
+    const lineNum = idx + 1;
+    if (/^\s*#using_animtree\b/i.test(lineText)) {
+      issues.push({
+        fileName,
+        severity: 'WARNING',
+        code: 'T6_REQUIEM_ANIMTREE_RISK',
+        message: 'La directiva #using_animtree puede fallar o lanzar error de opcode en T6Requiem si el animtree no existe en los archivos base.',
+        line: lineNum,
+        column: 1,
+        suggestion: 'Evita #using_animtree en mod menús ligeros si buscas compatibilidad con T6Requiem 2.4.1.',
+      });
+    }
+    const orMatches = lineText.match(/\|\|/g);
+    if (orMatches && orMatches.length >= 3) {
+      issues.push({
+        fileName,
+        severity: 'WARNING',
+        code: 'T6_CHAINED_OR_RISK',
+        message: 'Demasiados operadores "||" encadenados en una sola condición pueden corromper el bytecode en compiladores T6 antiguos.',
+        line: lineNum,
+        column: Math.max(1, lineText.indexOf('||') + 1),
+        suggestion: 'Divide la condición en variables intermedias o compila con gsc-tool (-g t6 -s pc).',
+      });
+    }
+  });
 
   issues.sort((a, b) => a.line - b.line || a.column - b.column);
 

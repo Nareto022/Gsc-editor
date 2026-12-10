@@ -17,6 +17,20 @@ class GscValidator(
     ): GscValidationReport {
         val issues = mutableListOf<ValidationIssue>()
 
+        if (T6BuiltinRegistry.isProtectedBaseScript(fileName)) {
+            issues.add(
+                ValidationIssue(
+                    fileName = fileName,
+                    severity = IssueSeverity.ERROR,
+                    code = "STOCK_SCRIPT_CONFLICT",
+                    message = "El nombre '$fileName' sobrescribe un script nativo de Black Ops II y puede causar 'unhandled error for opcode 83' en T6Requiem.",
+                    line = 1,
+                    column = 1,
+                    suggestion = "Renombra el archivo a un nombre propio (ej. 'mi_menu.gsc' o 'main.gsc') en lugar de reemplazar '_hud_util.gsc'."
+                )
+            )
+        }
+
         val lexResult = lexer.tokenize(source)
         for (lexErr in lexResult.errors) {
             issues.add(
@@ -140,6 +154,38 @@ class GscValidator(
                         line = fn.line,
                         column = fn.column,
                         suggestion = "Evita llamar setText() en bucles continuos en T6; actualiza el HUD solo cuando cambie la opción."
+                    )
+                )
+            }
+        }
+
+        val animtreeRegex = Regex("""^\s*#using_animtree\b""", RegexOption.IGNORE_CASE)
+        source.lines().forEachIndexed { idx, lineText ->
+            val lineNum = idx + 1
+            if (animtreeRegex.containsMatchIn(lineText)) {
+                issues.add(
+                    ValidationIssue(
+                        fileName = fileName,
+                        severity = IssueSeverity.WARNING,
+                        code = "T6_REQUIEM_ANIMTREE_RISK",
+                        message = "La directiva #using_animtree puede fallar o lanzar error de opcode en T6Requiem si el animtree no existe.",
+                        line = lineNum,
+                        column = 1,
+                        suggestion = "Evita #using_animtree en mod menús ligeros para T6Requiem 2.4.1."
+                    )
+                )
+            }
+            val orCount = Regex("""\|\|""").findAll(lineText).count()
+            if (orCount >= 3) {
+                issues.add(
+                    ValidationIssue(
+                        fileName = fileName,
+                        severity = IssueSeverity.WARNING,
+                        code = "T6_CHAINED_OR_RISK",
+                        message = "Demasiados operadores '||' encadenados en una condición pueden corromper el bytecode en compiladores T6 antiguos.",
+                        line = lineNum,
+                        column = (lineText.indexOf("||") + 1).coerceAtLeast(1),
+                        suggestion = "Divide la condición en variables intermedias o compila con gsc-tool (-g t6 -s pc)."
                     )
                 )
             }

@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import com.t6gsc.studio.data.export.SafExporter
 import com.t6gsc.studio.data.model.GscFile
 import com.t6gsc.studio.data.model.GscProject
+import com.t6gsc.studio.data.model.T6ClientTarget
 import com.t6gsc.studio.data.model.T6GameMode
 import com.t6gsc.studio.engine.gsc.autocomplete.AutocompleteSuggestion
 import com.t6gsc.studio.engine.gsc.autocomplete.GscAutocompleteEngine
@@ -19,6 +20,7 @@ import com.t6gsc.studio.engine.gsc.templates.T6OptionGenerator
 import com.t6gsc.studio.engine.gsc.templates.T6OptionKind
 import com.t6gsc.studio.engine.gsc.validator.GscValidationReport
 import com.t6gsc.studio.engine.gsc.validator.GscValidator
+import com.t6gsc.studio.engine.gsc.validator.T6BuiltinRegistry
 import com.t6gsc.studio.engine.gsc.validator.ValidationIssue
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,7 +43,8 @@ data class StudioUiState(
     val autocompletePrefix: String = "",
     val suggestions: List<AutocompleteSuggestion> = emptyList(),
     val bundleMinify: Boolean = false,
-    val bundleOutputName: String = "main.gsc",
+    val clientTarget: T6ClientTarget = T6ClientTarget.T6_REQUIEM,
+    val bundleOutputName: String = "mi_menu.gsc",
     val bundleResult: GscBundleResult = GscBundleResult("", emptyList(), 0, 0, 0),
     val exportFolderUri: Uri? = null,
     val exportFolderName: String? = null,
@@ -326,6 +329,10 @@ class StudioViewModel : ViewModel() {
         }
     }
 
+    fun setClientTarget(target: T6ClientTarget) {
+        _uiState.update { it.copy(clientTarget = target) }
+    }
+
     fun setExportFolder(context: Context, treeUri: Uri) {
         val folderName = SafExporter.persistFolderPermission(context, treeUri)
         _uiState.update {
@@ -359,15 +366,89 @@ class StudioViewModel : ViewModel() {
         )
 
         result.onSuccess { exportedPath ->
+            val msg = if (T6BuiltinRegistry.isProtectedBaseScript(state.bundleOutputName)) {
+                "Exportado en $exportedPath (Aviso: renombrar para no sobrescribir script base)."
+            } else {
+                "Exportado correctamente: $exportedPath"
+            }
             _uiState.update {
                 it.copy(
                     bundleResult = bundle,
-                    statusMessage = "Exportado correctamente: $exportedPath"
+                    statusMessage = msg
                 )
             }
         }.onFailure { err ->
             _uiState.update {
                 it.copy(statusMessage = "Error al exportar: ${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun exportToGameStructure(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona la carpeta raíz del juego o mods.") }
+            return
+        }
+
+        val bundle = bundler.bundle(state.project.files, state.bundleMinify)
+        if (bundle.outputCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para empaquetar.") }
+            return
+        }
+
+        SafExporter.exportGameModStructure(
+            context = context,
+            treeUri = uri,
+            gameMode = state.project.gameMode,
+            rawFileName = state.bundleOutputName,
+            content = bundle.outputCode
+        ).onSuccess { exportedPath ->
+            val msg = if (T6BuiltinRegistry.isProtectedBaseScript(state.bundleOutputName)) {
+                "Guardado en $exportedPath (Aviso: renombra el archivo para evitar opcode 83)."
+            } else {
+                "Mod exportado en estructura del juego: $exportedPath"
+            }
+            _uiState.update { it.copy(bundleResult = bundle, statusMessage = msg) }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al exportar mod: ${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun exportModZip(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta de destino.") }
+            return
+        }
+
+        val bundle = bundler.bundle(state.project.files, state.bundleMinify)
+        if (bundle.outputCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para empaquetar.") }
+            return
+        }
+
+        SafExporter.exportModZip(
+            context = context,
+            treeUri = uri,
+            projectName = state.project.name,
+            gameMode = state.project.gameMode,
+            rawFileName = state.bundleOutputName,
+            content = bundle.outputCode
+        ).onSuccess { zipPath ->
+            _uiState.update {
+                it.copy(
+                    bundleResult = bundle,
+                    statusMessage = "Paquete Mod T6 (.zip) exportado: $zipPath"
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al crear ZIP: ${err.localizedMessage ?: "desconocido"}")
             }
         }
     }
@@ -387,7 +468,29 @@ class StudioViewModel : ViewModel() {
                 editorValue = TextFieldValue(firstFile.content),
                 reportsByFile = reports,
                 bundleResult = bundle,
+                clientTarget = if (template.id == "t6_requiem_safe_example") T6ClientTarget.T6_REQUIEM else it.clientTarget,
+                bundleOutputName = if (template.id == "t6_requiem_safe_example") "t6r_ejemplo_menu.gsc" else it.bundleOutputName,
                 statusMessage = "Plantilla '${template.title}' cargada en el editor."
+            )
+        }
+    }
+
+    fun loadTemplateToValidator(template: T6MenuTemplate) {
+        val freshFiles = template.project.files.map { it.copy() }
+        val newProject = template.project.copy(files = freshFiles)
+        val firstFile = freshFiles.first()
+        val reports = validateAllFiles(newProject)
+        val bundle = bundler.bundle(freshFiles, _uiState.value.bundleMinify)
+
+        _uiState.update {
+            it.copy(
+                selectedTab = StudioTab.VALIDATOR,
+                project = newProject,
+                activeFileId = firstFile.id,
+                editorValue = TextFieldValue(firstFile.content),
+                reportsByFile = reports,
+                bundleResult = bundle,
+                statusMessage = "Demo '${template.title}' abierta en el Validador."
             )
         }
     }

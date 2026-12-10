@@ -19,13 +19,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -34,12 +38,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.t6gsc.studio.data.model.T6ClientTarget
 import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.engine.gsc.validator.T6BuiltinRegistry
 import com.t6gsc.studio.ui.theme.T6Colors
 import com.t6gsc.studio.ui.viewmodel.StudioUiState
 import com.t6gsc.studio.ui.viewmodel.StudioViewModel
@@ -50,7 +58,13 @@ fun BundlerExportScreen(
     viewModel: StudioViewModel
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scrollState = rememberScrollState()
+    val cleanFileName = state.bundleOutputName.trim().ifEmpty { "mi_menu.gsc" }.let {
+        if (it.endsWith(".gsc", ignoreCase = true)) it else "$it.gsc"
+    }
+    val isProtectedOutput = T6BuiltinRegistry.isProtectedBaseScript(cleanFileName)
+    val termuxCmd = "gsc-tool -m comp -g t6 -s pc $cleanFileName"
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -74,6 +88,17 @@ fun BundlerExportScreen(
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
+
+        Text(text = "Cliente destino:", color = T6Colors.TextMuted, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            T6ClientTarget.entries.forEach { target ->
+                FilterChip(
+                    selected = state.clientTarget == target,
+                    onClick = { viewModel.setClientTarget(target) },
+                    label = { Text(target.label, fontSize = 11.sp) }
+                )
+            }
+        }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             T6GameMode.entries.forEach { mode ->
@@ -155,9 +180,29 @@ fun BundlerExportScreen(
                     value = state.bundleOutputName,
                     onValueChange = { viewModel.setBundleOutputName(it) },
                     label = { Text("Nombre del archivo final (.gsc)") },
+                    isError = isProtectedOutput,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                if (isProtectedOutput) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(T6Colors.ErrorRed.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                            .border(1.dp, T6Colors.ErrorRed.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .padding(10.dp)
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = T6Colors.ErrorRed, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "No sobrescribas '$cleanFileName' (como _hud_util.gsc); provoca 'opcode 83' en T6Requiem. Usa un nombre propio como mi_menu.gsc.",
+                            color = T6Colors.ErrorRed,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
 
                 Text(
                     text = "Tamaño: ${state.bundleResult.originalCharCount} -> ${state.bundleResult.finalCharCount} bytes • ${state.bundleResult.uniqueIncludesCount} #includes únicos",
@@ -202,12 +247,68 @@ fun BundlerExportScreen(
                     }
                 }
 
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = { viewModel.exportToGameStructure(context) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("En ${state.project.gameMode.plutoniumSubfolder}", fontSize = 11.sp)
+                    }
+
+                    Button(
+                        onClick = { viewModel.exportModZip(context) },
+                        colors = ButtonDefaults.buttonColors(containerColor = T6Colors.AccentCyan),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Inventory2, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Mod T6 (.zip)", fontSize = 11.sp)
+                    }
+                }
+
                 Text(
-                    text = "Plutonium T6 (PC): copia el archivo exportado dentro de " +
-                        "%localappdata%\\Plutonium\\storage\\t6\\${state.project.gameMode.plutoniumSubfolder}\\",
+                    text = "Ruta en ${state.clientTarget.label}: ${state.clientTarget.targetFolder(state.project.gameMode)}",
                     color = T6Colors.TextMuted,
                     fontSize = 11.sp
                 )
+
+                if (state.clientTarget == T6ClientTarget.T6_REQUIEM) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(T6Colors.EditorBg, RoundedCornerShape(8.dp))
+                            .border(1.dp, T6Colors.Border, RoundedCornerShape(8.dp))
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = "T6Requiem 2.4.1 (evitar opcode 83): compila el .gsc en Termux antes de copiarlo y evita fast_restart.",
+                            color = T6Colors.WarningAmber,
+                            fontSize = 11.sp
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = termuxCmd,
+                                color = T6Colors.AccentCyan,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { clipboard.setText(AnnotatedString(termuxCmd)) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Copiar comando", tint = T6Colors.TextPrimary, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
             }
         }
 

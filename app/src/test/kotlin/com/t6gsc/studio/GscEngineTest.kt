@@ -100,4 +100,35 @@ class GscEngineTest {
             assertEquals("La plantilla ${tpl.id} tuvo errores: ${reports.values.flatMap { it.issues }}", 0, totalErrors)
         }
     }
+
+    @Test
+    fun `validador bloquea sobrescritura de _hud_util y alerta condiciones OR largas`() {
+        val code = """
+            init()
+            {
+                if(a == 1 || b == 2 || c == 3 || d == 4)
+                {
+                    self iPrintLn("test");
+                }
+            }
+        """.trimIndent()
+
+        val report = validator.validate("_hud_util.gsc", code)
+        val codes = report.issues.map { it.code }
+        assertTrue("Debe bloquear conflicto de script base", "STOCK_SCRIPT_CONFLICT" in codes)
+        assertTrue("Debe advertir operadores OR encadenados", "T6_CHAINED_OR_RISK" in codes)
+    }
+
+    @Test
+    fun `ejemplo opcode 83 detecta conflicto base, animtree, include y punto y coma`() {
+        val demo = T6MenuTemplates.opcode83BrokenExample()
+        val file = demo.project.files.first()
+        val report = validator.validate(file.name, file.content, isEntryFile = file.isEntryPoint)
+        val codes = report.issues.map { it.code }
+        assertTrue("STOCK_SCRIPT_CONFLICT" in codes)
+        assertTrue("T6_REQUIEM_ANIMTREE_RISK" in codes)
+        assertTrue("MISSING_INCLUDE" in codes)
+        assertTrue("MISSING_SEMICOLON" in codes)
+        assertTrue("T6_CHAINED_OR_RISK" in codes)
+    }
 }

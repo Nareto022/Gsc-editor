@@ -64,6 +64,11 @@ export const T6_INCLUDE_REQUIRED_FUNCTIONS: Record<string, string[]> = {
   showelem: ['maps\\mp\\gametypes\\_hud_util'],
   updatebar: ['maps\\mp\\gametypes\\_hud_util'],
 
+  hintmessage: ['maps\\mp\\gametypes\\_hud_message'],
+  notifymessage: ['maps\\mp\\gametypes\\_hud_message'],
+  oldnotifymessage: ['maps\\mp\\gametypes\\_hud_message'],
+  playercardsplashnotify: ['maps\\mp\\gametypes\\_hud_message'],
+
   is_player_valid: ['maps\\mp\\zombies\\_zm_utility'],
   wait_network_frame: ['maps\\mp\\zombies\\_zm_utility'],
   get_round_enemy_array: ['maps\\mp\\zombies\\_zm_utility'],
@@ -76,6 +81,20 @@ export const T6_INCLUDE_REQUIRED_FUNCTIONS: Record<string, string[]> = {
   add_to_player_score: ['maps\\mp\\zombies\\_zm_score'],
   minus_to_player_score: ['maps\\mp\\zombies\\_zm_score'],
 };
+
+export const PROTECTED_T6_BASE_SCRIPTS = new Set<string>([
+  '_hud_util.gsc',
+  '_hud_message.gsc',
+  '_utility.gsc',
+  '_zm_utility.gsc',
+  '_rank.gsc',
+  'utility.gsc',
+]);
+
+export function isProtectedT6BaseScript(fileName: string): boolean {
+  const baseName = fileName.trim().split(/[/\\]/).pop()?.toLowerCase() ?? '';
+  return PROTECTED_T6_BASE_SCRIPTS.has(baseName);
+}
 
 export function isKnownT6Function(name: string): boolean {
   const lower = name.toLowerCase();

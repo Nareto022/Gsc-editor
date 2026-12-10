@@ -960,6 +960,11 @@ object T6BuiltinRegistry {
         "showelem" to listOf("maps\\\\mp\\\\gametypes\\\\_hud_util"),
         "updatebar" to listOf("maps\\\\mp\\\\gametypes\\\\_hud_util"),
 
+        "hintmessage" to listOf("maps\\\\mp\\\\gametypes\\\\_hud_message"),
+        "notifymessage" to listOf("maps\\\\mp\\\\gametypes\\\\_hud_message"),
+        "oldnotifymessage" to listOf("maps\\\\mp\\\\gametypes\\\\_hud_message"),
+        "playercardsplashnotify" to listOf("maps\\\\mp\\\\gametypes\\\\_hud_message"),
+
         "is_player_valid" to listOf("maps\\\\mp\\\\zombies\\\\_zm_utility"),
         "wait_network_frame" to listOf("maps\\\\mp\\\\zombies\\\\_zm_utility"),
         "get_round_enemy_array" to listOf("maps\\\\mp\\\\zombies\\\\_zm_utility"),
@@ -972,6 +977,20 @@ object T6BuiltinRegistry {
         "add_to_player_score" to listOf("maps\\\\mp\\\\zombies\\\\_zm_score"),
         "minus_to_player_score" to listOf("maps\\\\mp\\\\zombies\\\\_zm_score")
     )
+
+    val protectedBaseScripts: Set<String> = setOf(
+        "_hud_util.gsc",
+        "_hud_message.gsc",
+        "_utility.gsc",
+        "_zm_utility.gsc",
+        "_rank.gsc",
+        "utility.gsc"
+    )
+
+    fun isProtectedBaseScript(fileName: String): Boolean {
+        val base = fileName.trim().substringAfterLast('/').substringAfterLast('\\\\').lowercase()
+        return base in protectedBaseScripts
+    }
 
     fun isKnownFunction(name: String): Boolean {
         val lower = name.lowercase()
@@ -1043,6 +1062,20 @@ class GscValidator(
         isEntryFile: Boolean = false
     ): GscValidationReport {
         val issues = mutableListOf<ValidationIssue>()
+
+        if (T6BuiltinRegistry.isProtectedBaseScript(fileName)) {
+            issues.add(
+                ValidationIssue(
+                    fileName = fileName,
+                    severity = IssueSeverity.ERROR,
+                    code = "STOCK_SCRIPT_CONFLICT",
+                    message = "El nombre '$fileName' sobrescribe un script nativo de Black Ops II y puede causar 'unhandled error for opcode 83' en T6Requiem.",
+                    line = 1,
+                    column = 1,
+                    suggestion = "Renombra el archivo a un nombre propio (ej. 'mi_menu.gsc' o 'main.gsc') en lugar de reemplazar '_hud_util.gsc'."
+                )
+            )
+        }
 
         val lexResult = lexer.tokenize(source)
         for (lexErr in lexResult.errors) {
@@ -1167,6 +1200,38 @@ class GscValidator(
                         line = fn.line,
                         column = fn.column,
                         suggestion = "Evita llamar setText() en bucles continuos en T6; actualiza el HUD solo cuando cambie la opción."
+                    )
+                )
+            }
+        }
+
+        val animtreeRegex = Regex("""^\\s*#using_animtree\\b""", RegexOption.IGNORE_CASE)
+        source.lines().forEachIndexed { idx, lineText ->
+            val lineNum = idx + 1
+            if (animtreeRegex.containsMatchIn(lineText)) {
+                issues.add(
+                    ValidationIssue(
+                        fileName = fileName,
+                        severity = IssueSeverity.WARNING,
+                        code = "T6_REQUIEM_ANIMTREE_RISK",
+                        message = "La directiva #using_animtree puede fallar o lanzar error de opcode en T6Requiem si el animtree no existe.",
+                        line = lineNum,
+                        column = 1,
+                        suggestion = "Evita #using_animtree en mod menús ligeros para T6Requiem 2.4.1."
+                    )
+                )
+            }
+            val orCount = Regex("""\\|\\|""").findAll(lineText).count()
+            if (orCount >= 3) {
+                issues.add(
+                    ValidationIssue(
+                        fileName = fileName,
+                        severity = IssueSeverity.WARNING,
+                        code = "T6_CHAINED_OR_RISK",
+                        message = "Demasiados operadores '||' encadenados en una condición pueden corromper el bytecode en compiladores T6 antiguos.",
+                        line = lineNum,
+                        column = (lineText.indexOf("||") + 1).coerceAtLeast(1),
+                        suggestion = "Divide la condición en variables intermedias o compila con gsc-tool (-g t6 -s pc)."
                     )
                 )
             }

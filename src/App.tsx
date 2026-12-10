@@ -9,11 +9,15 @@ import { getAutocompleteSuggestions } from './engine/gsc/autocomplete';
 import { bundleGscFiles } from './engine/gsc/bundler';
 import {
   createMultiplayerTemplate,
+  getPlutoniumSubfolder,
   type GscFile,
   type GscProject,
+  type T6ClientTarget,
   type T6GameMode,
   type T6MenuTemplate,
 } from './engine/gsc/templates';
+import { createZipBlob } from './utils/zipBuilder';
+import { isProtectedT6BaseScript } from './engine/gsc/t6Registry';
 import type { ValidationIssue } from './engine/gsc/validator';
 import type { AutocompleteSuggestion } from './engine/gsc/autocomplete';
 
@@ -43,7 +47,8 @@ export default function App() {
   const [cursorPos, setCursorPos] = useState(0);
   const [scrollToLine, setScrollToLine] = useState<number | null>(null);
   const [minify, setMinify] = useState(false);
-  const [outputName, setOutputName] = useState('main.gsc');
+  const [clientTarget, setClientTarget] = useState<T6ClientTarget>('T6_REQUIEM');
+  const [outputName, setOutputName] = useState('mi_menu.gsc');
   const [toast, setToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -163,8 +168,21 @@ export default function App() {
     setProject({ ...tpl.project, files: clonedFiles });
     setActiveFileId(clonedFiles[0].id);
     setCursorPos(0);
+    if (tpl.id === 't6_requiem_safe_example') {
+      setClientTarget('T6_REQUIEM');
+      setOutputName('t6r_ejemplo_menu.gsc');
+    }
     setActiveTab('EDITOR');
     setToast(`Plantilla '${tpl.title}' cargada.`);
+  };
+
+  const handleTestTemplateInValidator = (tpl: T6MenuTemplate) => {
+    const clonedFiles = tpl.project.files.map((f) => ({ ...f }));
+    setProject({ ...tpl.project, files: clonedFiles });
+    setActiveFileId(clonedFiles[0].id);
+    setCursorPos(0);
+    setActiveTab('VALIDATOR');
+    setToast(`Demo '${tpl.title}' abierta en el Validador.`);
   };
 
   const getCleanOutputFileName = () => {
@@ -178,6 +196,11 @@ export default function App() {
       return;
     }
     const fileName = getCleanOutputFileName();
+    if (isProtectedT6BaseScript(fileName)) {
+      setToast(`Advertencia: '${fileName}' sobrescribe un script base de BO2 (causa opcode 83 en T6Requiem).`);
+    } else {
+      setToast(`Descargado ${fileName}`);
+    }
     const blob = new Blob([bundleResult.outputCode], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -187,7 +210,6 @@ export default function App() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    setToast(`Descargado ${fileName}`);
   };
 
   const handleExportToFolder = async () => {
@@ -224,6 +246,72 @@ export default function App() {
       // Fallback to direct browser download if user cancels or iframe restricts directory picker
       if (err instanceof DOMException && err.name === 'AbortError') return;
       handleDownloadBundledGsc();
+    }
+  };
+
+  const handleDownloadModZip = () => {
+    if (!bundleResult.outputCode.trim()) {
+      setToast('Selecciona al menos un archivo para empaquetar.');
+      return;
+    }
+    const fileName = getCleanOutputFileName();
+    const baseName = fileName.replace(/\.gsc$/i, '');
+    const subfolder = getPlutoniumSubfolder(project.gameMode);
+    const scriptPath = `${subfolder}/${fileName}`;
+    const modJson = JSON.stringify(
+      {
+        name: project.name || baseName,
+        author: 'T6 GSC Studio',
+        description: `Mod Menu T6 (${project.gameMode}) exportado para partidas privadas/locales.`,
+        version: '1.0',
+      },
+      null,
+      2
+    );
+    const compileScript = `#!/usr/bin/env bash
+# Compilar para T6Requiem 2.4.1 / T6 bytecode binario en Termux o Linux:
+gsc-tool -m comp -g t6 -s pc "${scriptPath}"
+`;
+    const readme = `MOD PACK T6 EXPORTADO POR T6 GSC STUDIO
+==========================================
+Script principal: ${scriptPath}
+
+1) PLUTONIUM T6 (PC - carga directa):
+   Copia la carpeta '${subfolder}' en:
+   %localappdata%\\Plutonium\\storage\\t6\\
+
+   O coloca esta carpeta dentro de:
+   %localappdata%\\Plutonium\\storage\\t6\\mods\\${baseName}\\
+
+2) T6REQUIEM 2.4.1 (ANDROID):
+   T6Requiem requiere el .gsc compilado a bytecode T6 (no texto plano) para evitar 'opcode 83'.
+   Ejecuta en Termux antes de copiarlo:
+     gsc-tool -m comp -g t6 -s pc "${scriptPath}"
+   Luego copia el .gsc compilado a:
+     t6r/data/${subfolder}/${fileName}
+   Inicia partida desde el menu principal (evita fast_restart).
+`;
+
+    const blob = createZipBlob([
+      { path: scriptPath, content: bundleResult.outputCode },
+      { path: 'mod.json', content: modJson },
+      { path: 'compilar_t6r.sh', content: compileScript },
+      { path: 'LEEME_INSTALACION.txt', content: readme },
+    ]);
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${baseName}_T6_Mod.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+
+    if (isProtectedT6BaseScript(fileName)) {
+      setToast(`Mod ZIP exportado (Aviso: renombra '${fileName}' antes de copiarlo a T6Requiem).`);
+    } else {
+      setToast(`Paquete Mod T6 descargado: ${baseName}_T6_Mod.zip`);
     }
   };
 
@@ -300,6 +388,7 @@ export default function App() {
             onAddFile={handleAddFile}
             onDeleteFile={handleDeleteFile}
             onImportFile={handleImportFile}
+            onNotify={setToast}
             onChangeCode={handleChangeCode}
             onApplySuggestion={handleApplySuggestion}
             onInsertOption={handleInsertOption}
@@ -323,12 +412,14 @@ export default function App() {
           <BundlerPanel
             files={project.files}
             gameMode={project.gameMode}
+            clientTarget={clientTarget}
             minify={minify}
             outputName={outputName}
             bundleResult={bundleResult}
             onChangeGameMode={(mode: T6GameMode) =>
               setProject((prev) => ({ ...prev, gameMode: mode }))
             }
+            onChangeClientTarget={setClientTarget}
             onToggleIncludeFile={(fileId) =>
               setProject((prev) => ({
                 ...prev,
@@ -341,10 +432,16 @@ export default function App() {
             onChangeOutputName={setOutputName}
             onExportFolder={handleExportToFolder}
             onDownloadFile={handleDownloadBundledGsc}
+            onDownloadModZip={handleDownloadModZip}
           />
         )}
 
-        {activeTab === 'TEMPLATES' && <TemplatesPanel onLoadTemplate={handleLoadTemplate} />}
+        {activeTab === 'TEMPLATES' && (
+          <TemplatesPanel
+            onLoadTemplate={handleLoadTemplate}
+            onTestInValidator={handleTestTemplateInValidator}
+          />
+        )}
 
         {activeTab === 'ANDROID' && <AndroidGitHubPanel />}
       </main>

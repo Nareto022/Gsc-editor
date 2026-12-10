@@ -1,4 +1,5 @@
 export type T6GameMode = 'MULTIPLAYER' | 'ZOMBIES';
+export type T6ClientTarget = 'PLUTONIUM' | 'T6_REQUIEM';
 
 export interface GscFile {
   id: string;
@@ -26,6 +27,11 @@ export type T6OptionKind = 'TOGGLE' | 'WEAPON' | 'DVAR' | 'CUSTOM';
 
 export function getPlutoniumSubfolder(mode: T6GameMode): string {
   return mode === 'MULTIPLAYER' ? 'scripts/mp' : 'scripts/zm';
+}
+
+export function getClientScriptFolder(client: T6ClientTarget, mode: T6GameMode): string {
+  const sub = getPlutoniumSubfolder(mode);
+  return client === 'T6_REQUIEM' ? `t6r/data/${sub}` : `%localappdata%\\Plutonium\\storage\\t6\\${sub.replace('/', '\\')}`;
 }
 
 export function createMultiplayerTemplate(): T6MenuTemplate {
@@ -675,8 +681,304 @@ zmUnlimitedAmmo()
   };
 }
 
+export function createT6RequiemExampleTemplate(): T6MenuTemplate {
+  return {
+    id: 't6_requiem_safe_example',
+    title: 'Ejemplo Seguro T6Requiem 2.4.1 (Sin Opcode 83)',
+    subtitle: 'Menú ligero en un solo archivo con nombre propio (t6r_ejemplo_menu.gsc), sin #using_animtree ni condiciones || largas. Listo para compilar con gsc-tool.',
+    controlsSummary: 'Abrir: Apuntar + Cuchillo | Mover: Cruceta Arriba/Abajo | Elegir: Usar | Cerrar: Cuchillo',
+    project: {
+      name: 'T6Requiem Safe Example',
+      gameMode: 'MULTIPLAYER',
+      files: [
+        {
+          id: 't6r_safe_main',
+          name: 't6r_ejemplo_menu.gsc',
+          isEntryPoint: true,
+          includeInBundle: true,
+          content: `// Ejemplo compatible con T6Requiem 2.4.1 (Android)
+// 1) NO sobrescribas _hud_util.gsc (usa nombre propio: t6r_ejemplo_menu.gsc)
+// 2) Compila en Termux antes de copiar:
+//    gsc-tool -m comp -g t6 -s pc t6r_ejemplo_menu.gsc
+// 3) Copia el .gsc compilado a: t6r/data/scripts/mp/
+// 4) Inicia la partida desde el menu principal (evita fast_restart)
+
+#include maps\\mp\\_utility;
+#include common_scripts\\utility;
+#include maps\\mp\\gametypes\\_hud_util;
+
+init()
+{
+    level thread onPlayerConnect();
+}
+
+onPlayerConnect()
+{
+    for(;;)
+    {
+        level waittill("connected", player);
+        player thread onPlayerSpawned();
+    }
+}
+
+onPlayerSpawned()
+{
+    self endon("disconnect");
+    level endon("game_ended");
+
+    self.t6rReady = false;
+    self.t6rOpen = false;
+
+    for(;;)
+    {
+        self waittill("spawned_player");
+        if(!self.t6rReady && self isHost())
+        {
+            self.t6rReady = true;
+            self thread startT6RequiemMenu();
+            self iPrintLn("^2T6Requiem Menu listo: ^7Apuntar + Cuchillo");
+        }
+    }
+}
+
+startT6RequiemMenu()
+{
+    self endon("disconnect");
+    self.t6rCursor = 0;
+    self.t6rLabels = [];
+    self.t6rLabels[0] = "God Mode";
+    self.t6rLabels[1] = "Velocidad x2";
+    self.t6rLabels[2] = "Rellenar Municion";
+
+    for(;;)
+    {
+        if(!self.t6rOpen)
+        {
+            if(self adsButtonPressed() && self meleeButtonPressed())
+            {
+                self openT6rHud();
+                wait 0.25;
+            }
+        }
+        else
+        {
+            if(self actionSlotOneButtonPressed())
+            {
+                self moveT6rCursor(-1);
+                wait 0.15;
+            }
+            else if(self actionSlotTwoButtonPressed())
+            {
+                self moveT6rCursor(1);
+                wait 0.15;
+            }
+            else if(self useButtonPressed())
+            {
+                self runT6rOption(self.t6rCursor);
+                wait 0.2;
+            }
+            else if(self meleeButtonPressed())
+            {
+                self closeT6rHud();
+                wait 0.25;
+            }
+        }
+        wait 0.05;
+    }
+}
+
+openT6rHud()
+{
+    self.t6rOpen = true;
+    self.t6rTitle = self createFontString("objective", 1.5);
+    self.t6rTitle setPoint("CENTER", "CENTER", 170, -75);
+    self.t6rTitle setText("^3T6Requiem Menu");
+    self.t6rLines = [];
+    self drawT6rOptions();
+}
+
+drawT6rOptions()
+{
+    self clearT6rLines();
+    for(i = 0; i < self.t6rLabels.size; i++)
+    {
+        hud = self createFontString("objective", 1.2);
+        hud setPoint("CENTER", "CENTER", 170, -40 + (i * 20));
+        if(i == self.t6rCursor)
+        {
+            hud setText("^2> " + self.t6rLabels[i]);
+        }
+        else
+        {
+            hud setText("^7" + self.t6rLabels[i]);
+        }
+        self.t6rLines[i] = hud;
+    }
+}
+
+moveT6rCursor(delta)
+{
+    total = self.t6rLabels.size;
+    self.t6rCursor += delta;
+    if(self.t6rCursor < 0)
+    {
+        self.t6rCursor = total - 1;
+    }
+    if(self.t6rCursor >= total)
+    {
+        self.t6rCursor = 0;
+    }
+    self drawT6rOptions();
+}
+
+runT6rOption(index)
+{
+    if(index == 0)
+    {
+        self toggleT6rGod();
+    }
+    else if(index == 1)
+    {
+        self toggleT6rSpeed();
+    }
+    else if(index == 2)
+    {
+        weap = self getCurrentWeapon();
+        if(weap != "none")
+        {
+            self giveMaxAmmo(weap);
+            self iPrintLn("^2Municion rellenada");
+        }
+    }
+}
+
+closeT6rHud()
+{
+    self.t6rOpen = false;
+    self clearT6rLines();
+    if(isDefined(self.t6rTitle))
+    {
+        self.t6rTitle destroyElem();
+    }
+}
+
+clearT6rLines()
+{
+    if(!isDefined(self.t6rLines))
+    {
+        return;
+    }
+    for(i = 0; i < self.t6rLines.size; i++)
+    {
+        if(isDefined(self.t6rLines[i]))
+        {
+            self.t6rLines[i] destroyElem();
+        }
+    }
+    self.t6rLines = [];
+}
+
+toggleT6rGod()
+{
+    if(!isDefined(self.t6rGod))
+    {
+        self.t6rGod = false;
+    }
+    self.t6rGod = !self.t6rGod;
+    if(self.t6rGod)
+    {
+        self enableInvulnerability();
+        self iPrintLn("God Mode: ^2ON");
+    }
+    else
+    {
+        self disableInvulnerability();
+        self iPrintLn("God Mode: ^1OFF");
+    }
+}
+
+toggleT6rSpeed()
+{
+    if(!isDefined(self.t6rSpeed))
+    {
+        self.t6rSpeed = false;
+    }
+    self.t6rSpeed = !self.t6rSpeed;
+    if(self.t6rSpeed)
+    {
+        self setMoveSpeedScale(2.0);
+        self iPrintLn("Velocidad: ^2x2");
+    }
+    else
+    {
+        self setMoveSpeedScale(1.0);
+        self iPrintLn("Velocidad: ^1Normal");
+    }
+}`,
+        },
+      ],
+    },
+  };
+}
+
+export function createOpcode83BrokenExample(): T6MenuTemplate {
+  return {
+    id: 't6_opcode83_demo',
+    title: 'Ejemplo con Fallo Opcode 83 (Demo Validador)',
+    subtitle: 'Simula los errores típicos en T6Requiem 2.4.1 (_hud_util.gsc, #using_animtree, || largo e #include faltante) para ver cómo los detecta el Validador.',
+    controlsSummary: 'Demo diagnóstica: revisa la pestaña Validador para corregir cada línea',
+    project: {
+      name: 'Demo Error Opcode 83',
+      gameMode: 'MULTIPLAYER',
+      files: [
+        {
+          id: 'opcode83_broken',
+          name: '_hud_util.gsc',
+          isEntryPoint: true,
+          includeInBundle: true,
+          content: `// EJEMPLO CON FALLOS TIPICOS DE OPCODE 83 EN T6REQUIEM 2.4.1
+// Revisa la pestaña Validador para ver cada error detectado:
+#using_animtree("generic_human");
+
+init()
+{
+    level thread onPlayerConnect();
+}
+
+onPlayerConnect()
+{
+    for(;;)
+    {
+        level waittill("connected", player);
+        player thread checkButtons();
+    }
+}
+
+checkButtons()
+{
+    self endon("disconnect");
+    // Falta #include maps\\mp\\gametypes\\_hud_util;
+    title = self createFontString("objective", 1.5);
+    title setText("Menu con errores")
+
+    // Demasiados || encadenados en T6Requiem:
+    if(self adsButtonPressed() || self meleeButtonPressed() || self attackButtonPressed() || self useButtonPressed())
+    {
+        self iPrintLn("Boton detectado");
+    }
+}`,
+        },
+      ],
+    },
+  };
+}
+
 export function getAllTemplates(): T6MenuTemplate[] {
-  return [createMultiplayerTemplate(), createZombiesTemplate()];
+  return [
+    createMultiplayerTemplate(),
+    createZombiesTemplate(),
+    createT6RequiemExampleTemplate(),
+  ];
 }
 
 export function generateGscOption(
