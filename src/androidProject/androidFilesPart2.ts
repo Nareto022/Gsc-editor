@@ -225,7 +225,7 @@ class GscLexer {
                     column++
                 }
                 if (!closed) {
-                    errors.add(GscLexError("Cadena de texto sin cerrar (\")", startLine, startCol))
+                    errors.add(GscLexError("Cadena de texto sin cerrar (\\")", startLine, startCol))
                 }
                 tokens.add(
                     GscToken(GscTokenType.STRING, source.substring(start, index), startLine, startCol, start, index)
