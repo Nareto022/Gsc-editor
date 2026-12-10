@@ -2042,7 +2042,7 @@ class GscEngineTest {
     @Test
     fun \`lexer reconoce directivas, comentarios dev y cadenas sin cerrar\`() {
         val code = """
-            #include maps\\\\mp\\\\_utility;
+            #include maps\\mp\\_utility;
             /# bloque dev #/
             init()
             {
@@ -2094,7 +2094,7 @@ class GscEngineTest {
             name = "a.gsc",
             isEntryPoint = true,
             content = """
-                #include maps\\\\mp\\\\_utility;
+                #include maps\\mp\\_utility;
                 // comentario a eliminar
                 init() { self iPrintLn("// esto NO es comentario"); }
             """.trimIndent()
@@ -2102,7 +2102,7 @@ class GscEngineTest {
         val f2 = GscFile(
             name = "b.gsc",
             content = """
-                #include maps\\\\mp\\\\_utility;
+                #include maps\\mp\\_utility;
                 helper() { wait 0.05; }
             """.trimIndent()
         )

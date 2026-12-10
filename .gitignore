@@ -1,8 +1,21 @@
+# Node / Vite
 node_modules/
 build/
 dist/
 coverage/
-.DS_Store
 *.log
 .env*
 !.env.example
+
+# Android / Gradle
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab

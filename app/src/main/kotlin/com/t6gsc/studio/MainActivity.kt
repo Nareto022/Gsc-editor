@@ -1,0 +1,129 @@
+package com.t6gsc.studio
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.DashboardCustomize
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.t6gsc.studio.ui.screens.BundlerExportScreen
+import com.t6gsc.studio.ui.screens.EditorScreen
+import com.t6gsc.studio.ui.screens.TemplatesScreen
+import com.t6gsc.studio.ui.screens.ValidatorScreen
+import com.t6gsc.studio.ui.theme.T6Colors
+import com.t6gsc.studio.ui.theme.T6GscStudioTheme
+import com.t6gsc.studio.ui.viewmodel.StudioTab
+import com.t6gsc.studio.ui.viewmodel.StudioViewModel
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            T6GscStudioTheme {
+                T6GscStudioApp()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
+    val state by studioViewModel.uiState.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.statusMessage) {
+        val msg = state.statusMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            studioViewModel.clearStatusMessage()
+        }
+    }
+
+    Scaffold(
+        containerColor = T6Colors.Background,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = "T6 GSC Studio",
+                        color = T6Colors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = T6Colors.Surface
+                )
+            )
+        },
+        bottomBar = {
+            NavigationBar(containerColor = T6Colors.Surface) {
+                StudioTab.entries.forEach { tab ->
+                    val icon = when (tab) {
+                        StudioTab.EDITOR -> Icons.Default.Code
+                        StudioTab.VALIDATOR -> Icons.Default.BugReport
+                        StudioTab.BUNDLER -> Icons.Default.Inventory2
+                        StudioTab.TEMPLATES -> Icons.Default.DashboardCustomize
+                    }
+                    NavigationBarItem(
+                        selected = state.selectedTab == tab,
+                        onClick = { studioViewModel.selectTab(tab) },
+                        icon = { Icon(icon, contentDescription = tab.title) },
+                        label = { Text(tab.title, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (state.selectedTab) {
+                StudioTab.EDITOR -> EditorScreen(
+                    state = state,
+                    viewModel = studioViewModel,
+                    onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
+                )
+                StudioTab.VALIDATOR -> ValidatorScreen(
+                    state = state,
+                    viewModel = studioViewModel
+                )
+                StudioTab.BUNDLER -> BundlerExportScreen(
+                    state = state,
+                    viewModel = studioViewModel
+                )
+                StudioTab.TEMPLATES -> TemplatesScreen(
+                    viewModel = studioViewModel
+                )
+            }
+        }
+    }
+}
