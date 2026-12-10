@@ -1,0 +1,2135 @@
+import { createMultiplayerTemplate, createZombiesTemplate } from '../engine/gsc/templates';
+import { ANDROID_FILES_CORE, type AndroidProjectFile } from './androidFilesPart1';
+import { ANDROID_FILES_ENGINE } from './androidFilesPart2';
+
+function escapeTripleQuoteKotlin(src: string): string {
+  return src.replace(/\\/g, '\\');
+}
+
+const mpTpl = createMultiplayerTemplate();
+const zmTpl = createZombiesTemplate();
+
+export const ANDROID_FILES_APP: AndroidProjectFile[] = [
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/data/model/GscModels.kt',
+    category: 'Datos y Templates',
+    description: 'Modelos GscFile, GscProject y T6GameMode.',
+    content: `package com.t6gsc.studio.data.model
+
+import java.util.UUID
+
+enum class T6GameMode(val label: String, val plutoniumSubfolder: String) {
+    MULTIPLAYER("Multiplayer / Bots", "scripts/mp"),
+    ZOMBIES("Zombies", "scripts/zm")
+}
+
+data class GscFile(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val content: String,
+    val isEntryPoint: Boolean = false,
+    val includeInBundle: Boolean = true
+)
+
+data class GscProject(
+    val name: String,
+    val gameMode: T6GameMode,
+    val files: List<GscFile>
+)
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/data/export/SafExporter.kt',
+    category: 'Datos y Templates',
+    description: 'Importador y exportador Storage Access Framework (SAF) con DocumentFile.',
+    content: `package com.t6gsc.studio.data.export
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
+
+object SafExporter {
+
+    fun persistFolderPermission(context: Context, treeUri: Uri): String {
+        try {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(treeUri, flags)
+        } catch (_: SecurityException) {
+        }
+
+        val doc = DocumentFile.fromTreeUri(context, treeUri)
+        return doc?.name ?: treeUri.lastPathSegment ?: "Carpeta seleccionada"
+    }
+
+    fun readGscFile(context: Context, fileUri: Uri): Result<Pair<String, String>> {
+        return runCatching {
+            val doc = DocumentFile.fromSingleUri(context, fileUri)
+            val rawName = doc?.name ?: "importado.gsc"
+            val fileName = if (rawName.endsWith(".gsc", ignoreCase = true)) rawName else "$rawName.gsc"
+
+            val content = context.contentResolver.openInputStream(fileUri)?.use { input ->
+                input.bufferedReader(Charsets.UTF_8).readText()
+            } ?: error("No se pudo leer el archivo seleccionado.")
+
+            fileName to content
+        }
+    }
+
+    fun exportGscFile(
+        context: Context,
+        treeUri: Uri,
+        rawFileName: String,
+        content: String
+    ): Result<String> {
+        return runCatching {
+            val folder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+
+            val fileName = if (rawFileName.endsWith(".gsc", ignoreCase = true)) {
+                rawFileName.trim()
+            } else {
+                "\${rawFileName.trim().ifEmpty { "main" }}.gsc"
+            }
+
+            folder.findFile(fileName)?.delete()
+
+            val targetFile = folder.createFile("application/octet-stream", fileName)
+                ?: error("No se pudo crear el archivo '$fileName' en la carpeta elegida.")
+
+            context.contentResolver.openOutputStream(targetFile.uri, "wt")?.use { stream ->
+                stream.write(content.toByteArray(Charsets.UTF_8))
+                stream.flush()
+            } ?: error("No se pudo abrir el flujo de escritura.")
+
+            "\${folder.name ?: "Carpeta"}/$fileName"
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/engine/gsc/templates/T6OptionGenerator.kt',
+    category: 'Datos y Templates',
+    description: 'Generador rápido de opciones GSC (Toggle, Arma, DVAR, Acción).',
+    content: `package com.t6gsc.studio.engine.gsc.templates
+
+enum class T6OptionKind(val title: String) {
+    TOGGLE("Toggle ON / OFF"),
+    WEAPON("Entregar Arma"),
+    DVAR("Cambiar DVAR"),
+    CUSTOM("Acción simple")
+}
+
+object T6OptionGenerator {
+
+    fun generate(
+        menuId: String,
+        optionLabel: String,
+        functionName: String,
+        kind: T6OptionKind,
+        extraParam: String
+    ): Pair<String, String> {
+        val cleanMenu = menuId.trim().ifEmpty { "Principal" }
+        val cleanLabel = optionLabel.trim().ifEmpty { "Nueva Opcion" }
+        val cleanFunc = sanitizeIdentifier(functionName.ifBlank { "opcionPersonalizada" })
+        val cleanParam = extraParam.trim()
+
+        val addOptionLine = when (kind) {
+            T6OptionKind.WEAPON ->
+                "self addOption(\\"$cleanMenu\\", \\"$cleanLabel\\", ::$cleanFunc, \\"\${cleanParam.ifEmpty { "dsr50_mp" }}\\");"
+            else ->
+                "self addOption(\\"$cleanMenu\\", \\"$cleanLabel\\", ::$cleanFunc);"
+        }
+
+        val functionBody = when (kind) {
+            T6OptionKind.TOGGLE -> """
+$cleanFunc()
+{
+    if(!isDefined(self.var_$cleanFunc))
+    {
+        self.var_$cleanFunc = false;
+    }
+    self.var_$cleanFunc = !self.var_$cleanFunc;
+
+    if(self.var_$cleanFunc)
+    {
+        self iPrintLn("$cleanLabel: ^2ON");
+    }
+    else
+    {
+        self iPrintLn("$cleanLabel: ^1OFF");
+    }
+}
+            """.trimIndent()
+
+            T6OptionKind.WEAPON -> """
+$cleanFunc(weaponName)
+{
+    self giveWeapon(weaponName);
+    self switchToWeapon(weaponName);
+    self giveMaxAmmo(weaponName);
+    self iPrintLn("Arma entregada: ^3" + weaponName);
+}
+            """.trimIndent()
+
+            T6OptionKind.DVAR -> {
+                val dvarName = cleanParam.ifEmpty { "g_speed" }
+                """
+$cleanFunc()
+{
+    setDvar("$dvarName", "300");
+    self iPrintLn("DVAR $dvarName actualizado");
+}
+                """.trimIndent()
+            }
+
+            T6OptionKind.CUSTOM -> """
+$cleanFunc()
+{
+    self iPrintLn("^3$cleanLabel ejecutado");
+}
+            """.trimIndent()
+        }
+
+        return addOptionLine to functionBody
+    }
+
+    private fun sanitizeIdentifier(raw: String): String {
+        val cleaned = raw.replace(Regex("[^A-Za-z0-9_]"), "")
+        return if (cleaned.isEmpty() || cleaned.first().isDigit()) {
+            "opt_$cleaned"
+        } else {
+            cleaned
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/engine/gsc/templates/T6MenuTemplates.kt',
+    category: 'Datos y Templates',
+    description: 'Plantillas de Mod Menú base para Multiplayer/Bots y Zombies T6.',
+    content: `package com.t6gsc.studio.engine.gsc.templates
+
+import com.t6gsc.studio.data.model.GscFile
+import com.t6gsc.studio.data.model.GscProject
+import com.t6gsc.studio.data.model.T6GameMode
+
+data class T6MenuTemplate(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val controlsSummary: String,
+    val project: GscProject
+)
+
+object T6MenuTemplates {
+
+    val allTemplates: List<T6MenuTemplate> by lazy {
+        listOf(multiplayerBaseTemplate(), zombiesBaseTemplate())
+    }
+
+    fun multiplayerBaseTemplate(): T6MenuTemplate {
+        val mainMenu = GscFile(
+            name = "main_menu.gsc",
+            isEntryPoint = true,
+            content = """
+${escapeTripleQuoteKotlin(mpTpl.project.files[0].content)}
+            """.trimIndent()
+        )
+
+        val hudUtils = GscFile(
+            name = "menu_hud.gsc",
+            isEntryPoint = false,
+            content = """
+${escapeTripleQuoteKotlin(mpTpl.project.files[1].content)}
+            """.trimIndent()
+        )
+
+        val optionsFile = GscFile(
+            name = "menu_options.gsc",
+            isEntryPoint = false,
+            content = """
+${escapeTripleQuoteKotlin(mpTpl.project.files[2].content)}
+            """.trimIndent()
+        )
+
+        return T6MenuTemplate(
+            id = "t6_mp_base",
+            title = "Base Mod Menú MP / Custom Games",
+            subtitle = "Multi-archivo con submenús, HUD limpio, God Mode, Armas y Gravedad.",
+            controlsSummary = "Abrir: Apuntar + Cuchillo | Mover: Cruceta Arriba/Abajo | Elegir: Usar | Atrás: Cuchillo",
+            project = GscProject(
+                name = "T6 MP Mod Menu",
+                gameMode = T6GameMode.MULTIPLAYER,
+                files = listOf(mainMenu, hudUtils, optionsFile)
+            )
+        )
+    }
+
+    fun zombiesBaseTemplate(): T6MenuTemplate {
+        val zmMain = GscFile(
+            name = "zm_main_menu.gsc",
+            isEntryPoint = true,
+            content = """
+${escapeTripleQuoteKotlin(zmTpl.project.files[0].content)}
+            """.trimIndent()
+        )
+
+        val zmHudAndOptions = GscFile(
+            name = "zm_options.gsc",
+            isEntryPoint = false,
+            content = """
+${escapeTripleQuoteKotlin(zmTpl.project.files[1].content)}
+            """.trimIndent()
+        )
+
+        return T6MenuTemplate(
+            id = "t6_zm_base",
+            title = "Base Mod Menú Zombies (ZM)",
+            subtitle = "Adaptado a partidas privadas/solo de Zombies T6 con puntos, Ray Gun y God Mode.",
+            controlsSummary = "Abrir: Apuntar + Cuchillo | Mover: Cruceta Arriba/Abajo | Elegir: Usar | Cerrar: Cuchillo",
+            project = GscProject(
+                name = "T6 Zombies Mod Menu",
+                gameMode = T6GameMode.ZOMBIES,
+                files = listOf(zmMain, zmHudAndOptions)
+            )
+        )
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/ui/theme/T6Theme.kt',
+    category: 'UI Compose',
+    description: 'Paleta oscura táctica y colores de sintaxis GSC.',
+    content: `package com.t6gsc.studio.ui.theme
+
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+
+object T6Colors {
+    val Background = Color(0xFF0E1116)
+    val Surface = Color(0xFF161B22)
+    val EditorBg = Color(0xFF0A0D12)
+    val Border = Color(0xFF28303D)
+    val PrimaryOrange = Color(0xFFFF6D00)
+    val AccentCyan = Color(0xFF00E5FF)
+    val TextPrimary = Color(0xFFE6EDF3)
+    val TextMuted = Color(0xFF8B949E)
+    val ErrorRed = Color(0xFFFF5252)
+    val WarningAmber = Color(0xFFFFB300)
+    val SuccessGreen = Color(0xFF00E676)
+
+    val SynKeyword = Color(0xFFFF7B72)
+    val SynDirective = Color(0xFFFFA657)
+    val SynString = Color(0xFFA5D6FF)
+    val SynNumber = Color(0xFF79C0FF)
+    val SynComment = Color(0xFF6E7681)
+    val SynFunction = Color(0xFFD2A8FF)
+    val SynOperator = Color(0xFF00E5FF)
+}
+
+private val T6DarkScheme = darkColorScheme(
+    primary = T6Colors.PrimaryOrange,
+    secondary = T6Colors.AccentCyan,
+    background = T6Colors.Background,
+    surface = T6Colors.Surface,
+    onPrimary = Color.Black,
+    onSecondary = Color.Black,
+    onBackground = T6Colors.TextPrimary,
+    onSurface = T6Colors.TextPrimary,
+    error = T6Colors.ErrorRed
+)
+
+@Composable
+fun T6GscStudioTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = T6DarkScheme,
+        content = content
+    )
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/ui/components/GscSyntaxHighlighter.kt',
+    category: 'UI Compose',
+    description: 'Resaltado de sintaxis GSC 1:1 para BasicTextField.',
+    content: `package com.t6gsc.studio.ui.components
+
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
+import com.t6gsc.studio.engine.gsc.lexer.GscLexer
+import com.t6gsc.studio.engine.gsc.lexer.GscTokenType
+import com.t6gsc.studio.engine.gsc.validator.T6BuiltinRegistry
+import com.t6gsc.studio.ui.theme.T6Colors
+
+class GscSyntaxVisualTransformation(
+    private val lexer: GscLexer = GscLexer()
+) : VisualTransformation {
+
+    override fun filter(text: AnnotatedString): TransformedText {
+        val raw = text.text
+        if (raw.isEmpty()) {
+            return TransformedText(text, OffsetMapping.Identity)
+        }
+
+        val tokens = lexer.tokenize(raw).tokens
+        val builder = AnnotatedString.Builder(raw)
+
+        for (i in tokens.indices) {
+            val token = tokens[i]
+            if (token.startOffset >= token.endOffset || token.endOffset > raw.length) continue
+
+            val style = when (token.type) {
+                GscTokenType.DIRECTIVE -> SpanStyle(color = T6Colors.SynDirective, fontWeight = FontWeight.Bold)
+                GscTokenType.KEYWORD -> SpanStyle(color = T6Colors.SynKeyword, fontWeight = FontWeight.SemiBold)
+                GscTokenType.STRING -> SpanStyle(color = T6Colors.SynString)
+                GscTokenType.NUMBER -> SpanStyle(color = T6Colors.SynNumber)
+                GscTokenType.COMMENT_LINE,
+                GscTokenType.COMMENT_BLOCK,
+                GscTokenType.COMMENT_DEV -> SpanStyle(color = T6Colors.SynComment)
+                GscTokenType.OPERATOR,
+                GscTokenType.DOUBLE_COLON -> SpanStyle(color = T6Colors.SynOperator)
+                GscTokenType.IDENTIFIER -> {
+                    val next = if (i + 1 < tokens.size) tokens[i + 1] else null
+                    val isFunction = next?.type == GscTokenType.LPAREN ||
+                        T6BuiltinRegistry.isKnownFunction(token.lexeme)
+                    if (isFunction) SpanStyle(color = T6Colors.SynFunction) else null
+                }
+                else -> null
+            }
+
+            if (style != null) {
+                builder.addStyle(style, token.startOffset, token.endOffset)
+            }
+        }
+
+        return TransformedText(builder.toAnnotatedString(), OffsetMapping.Identity)
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/ui/viewmodel/StudioViewModel.kt',
+    category: 'UI Compose',
+    description: 'ViewModel MVVM que coordena edición, validación, autocompletado, empaquetado y SAF.',
+    content: `package com.t6gsc.studio.ui.viewmodel
+
+import android.content.Context
+import android.net.Uri
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.ViewModel
+import com.t6gsc.studio.data.export.SafExporter
+import com.t6gsc.studio.data.model.GscFile
+import com.t6gsc.studio.data.model.GscProject
+import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.engine.gsc.autocomplete.AutocompleteSuggestion
+import com.t6gsc.studio.engine.gsc.autocomplete.GscAutocompleteEngine
+import com.t6gsc.studio.engine.gsc.bundler.GscBundleResult
+import com.t6gsc.studio.engine.gsc.bundler.GscBundler
+import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplate
+import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplates
+import com.t6gsc.studio.engine.gsc.templates.T6OptionGenerator
+import com.t6gsc.studio.engine.gsc.templates.T6OptionKind
+import com.t6gsc.studio.engine.gsc.validator.GscValidationReport
+import com.t6gsc.studio.engine.gsc.validator.GscValidator
+import com.t6gsc.studio.engine.gsc.validator.ValidationIssue
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+enum class StudioTab(val title: String) {
+    EDITOR("Editor"),
+    VALIDATOR("Validador"),
+    BUNDLER("Empaquetar"),
+    TEMPLATES("Plantillas")
+}
+
+data class StudioUiState(
+    val selectedTab: StudioTab = StudioTab.EDITOR,
+    val project: GscProject = T6MenuTemplates.multiplayerBaseTemplate().project,
+    val activeFileId: String = "",
+    val editorValue: TextFieldValue = TextFieldValue(""),
+    val reportsByFile: Map<String, GscValidationReport> = emptyMap(),
+    val autocompletePrefix: String = "",
+    val suggestions: List<AutocompleteSuggestion> = emptyList(),
+    val bundleMinify: Boolean = false,
+    val bundleOutputName: String = "main.gsc",
+    val bundleResult: GscBundleResult = GscBundleResult("", emptyList(), 0, 0, 0),
+    val exportFolderUri: Uri? = null,
+    val exportFolderName: String? = null,
+    val scrollToLineTrigger: Int? = null,
+    val statusMessage: String? = null
+) {
+    val activeFile: GscFile?
+        get() = project.files.firstOrNull { it.id == activeFileId } ?: project.files.firstOrNull()
+
+    val allIssues: List<ValidationIssue>
+        get() = reportsByFile.values.flatMap { it.issues }
+
+    val totalErrors: Int
+        get() = reportsByFile.values.sumOf { it.errorCount }
+
+    val totalWarnings: Int
+        get() = reportsByFile.values.sumOf { it.warningCount }
+}
+
+class StudioViewModel : ViewModel() {
+
+    private val validator = GscValidator()
+    private val autocomplete = GscAutocompleteEngine()
+    private val bundler = GscBundler()
+
+    private val _uiState = MutableStateFlow(createInitialState())
+    val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
+
+    private fun createInitialState(): StudioUiState {
+        val defaultProject = T6MenuTemplates.multiplayerBaseTemplate().project
+        val firstFile = defaultProject.files.first()
+        val reports = validateAllFiles(defaultProject)
+        val (_, initialSuggestions) = autocomplete.suggest(
+            firstFile.content,
+            0,
+            defaultProject.files.filter { it.id != firstFile.id }.map { it.content }
+        )
+        val bundle = bundler.bundle(defaultProject.files, minify = false)
+
+        return StudioUiState(
+            project = defaultProject,
+            activeFileId = firstFile.id,
+            editorValue = TextFieldValue(firstFile.content),
+            reportsByFile = reports,
+            suggestions = initialSuggestions,
+            bundleResult = bundle
+        )
+    }
+
+    fun selectTab(tab: StudioTab) {
+        _uiState.update { state ->
+            val refreshedBundle = if (tab == StudioTab.BUNDLER) {
+                bundler.bundle(state.project.files, state.bundleMinify)
+            } else {
+                state.bundleResult
+            }
+            state.copy(selectedTab = tab, bundleResult = refreshedBundle)
+        }
+    }
+
+    fun selectFile(fileId: String) {
+        _uiState.update { state ->
+            val file = state.project.files.firstOrNull { it.id == fileId } ?: return@update state
+            val otherCodes = state.project.files.filter { it.id != file.id }.map { it.content }
+            val (prefix, suggestions) = autocomplete.suggest(file.content, 0, otherCodes)
+            state.copy(
+                activeFileId = file.id,
+                editorValue = TextFieldValue(file.content),
+                autocompletePrefix = prefix,
+                suggestions = suggestions
+            )
+        }
+    }
+
+    fun addNewFile(rawName: String) {
+        val cleanName = rawName.trim().let {
+            if (it.isEmpty()) "nuevo_script.gsc"
+            else if (it.endsWith(".gsc", ignoreCase = true)) it
+            else "$it.gsc"
+        }
+
+        val newFile = GscFile(
+            name = cleanName,
+            content = "// Archivo $cleanName\\n\\nmiNuevaFuncion()\\n{\\n    self iPrintLn(\\"Hola T6\\");\\n}\\n",
+            isEntryPoint = false
+        )
+
+        _uiState.update { state ->
+            val updatedProject = state.project.copy(files = state.project.files + newFile)
+            val reports = validateAllFiles(updatedProject)
+            state.copy(
+                project = updatedProject,
+                activeFileId = newFile.id,
+                editorValue = TextFieldValue(newFile.content),
+                reportsByFile = reports,
+                bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify),
+                statusMessage = "Archivo '$cleanName' creado."
+            )
+        }
+    }
+
+    fun deleteFile(fileId: String) {
+        _uiState.update { state ->
+            if (state.project.files.size <= 1) {
+                return@update state.copy(statusMessage = "El proyecto debe tener al menos un archivo .gsc.")
+            }
+            val remaining = state.project.files.filterNot { it.id == fileId }
+            val nextActive = remaining.first()
+            val updatedProject = state.project.copy(files = remaining)
+            val reports = validateAllFiles(updatedProject)
+
+            state.copy(
+                project = updatedProject,
+                activeFileId = nextActive.id,
+                editorValue = TextFieldValue(nextActive.content),
+                reportsByFile = reports,
+                bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify)
+            )
+        }
+    }
+
+    fun importGscFile(context: Context, uri: Uri) {
+        SafExporter.readGscFile(context, uri).onSuccess { (fileName, content) ->
+            val imported = GscFile(name = fileName, content = content, isEntryPoint = false)
+            _uiState.update { state ->
+                val updatedProject = state.project.copy(files = state.project.files + imported)
+                val reports = validateAllFiles(updatedProject)
+                state.copy(
+                    selectedTab = StudioTab.EDITOR,
+                    project = updatedProject,
+                    activeFileId = imported.id,
+                    editorValue = TextFieldValue(imported.content),
+                    reportsByFile = reports,
+                    bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify),
+                    statusMessage = "Archivo '$fileName' importado."
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al importar: \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun insertGeneratedOption(
+        menuId: String,
+        optionLabel: String,
+        functionName: String,
+        kind: T6OptionKind,
+        extraParam: String
+    ) {
+        val (addOptionCall, fnBody) = T6OptionGenerator.generate(
+            menuId = menuId,
+            optionLabel = optionLabel,
+            functionName = functionName,
+            kind = kind,
+            extraParam = extraParam
+        )
+
+        val currentText = _uiState.value.editorValue.text
+        val cursor = _uiState.value.editorValue.selection.start.coerceIn(0, currentText.length)
+        val withCall = currentText.substring(0, cursor) + addOptionCall + "\\n" + currentText.substring(cursor)
+        val finalCode = withCall.trimEnd() + "\\n\\n" + fnBody + "\\n"
+
+        onCodeChanged(TextFieldValue(text = finalCode, selection = TextRange(cursor + addOptionCall.length)))
+        _uiState.update { it.copy(statusMessage = "Opción '$optionLabel' y su función añadidas.") }
+    }
+
+    fun onCodeChanged(newValue: TextFieldValue) {
+        _uiState.update { state ->
+            val currentFile = state.activeFile ?: return@update state
+            val updatedFiles = state.project.files.map { file ->
+                if (file.id == currentFile.id) file.copy(content = newValue.text) else file
+            }
+            val updatedProject = state.project.copy(files = updatedFiles)
+            val reports = validateAllFiles(updatedProject)
+            val otherCodes = updatedFiles.filter { it.id != currentFile.id }.map { it.content }
+            val (prefix, suggestions) = autocomplete.suggest(
+                newValue.text,
+                newValue.selection.start,
+                otherCodes
+            )
+
+            state.copy(
+                project = updatedProject,
+                editorValue = newValue,
+                reportsByFile = reports,
+                autocompletePrefix = prefix,
+                suggestions = suggestions
+            )
+        }
+    }
+
+    fun applySuggestion(suggestion: AutocompleteSuggestion) {
+        val state = _uiState.value
+        val current = state.editorValue
+        val text = current.text
+        val cursor = current.selection.start.coerceIn(0, text.length)
+        val prefixLen = state.autocompletePrefix.length
+        val replaceStart = (cursor - prefixLen).coerceAtLeast(0)
+
+        val newText = text.substring(0, replaceStart) + suggestion.insertText + text.substring(cursor)
+        val newCursor = replaceStart + suggestion.insertText.length
+
+        onCodeChanged(TextFieldValue(text = newText, selection = TextRange(newCursor)))
+    }
+
+    fun insertQuickText(snippet: String) {
+        val current = _uiState.value.editorValue
+        val text = current.text
+        val start = current.selection.min.coerceIn(0, text.length)
+        val end = current.selection.max.coerceIn(0, text.length)
+
+        val newText = text.substring(0, start) + snippet + text.substring(end)
+        val newCursor = start + snippet.length
+
+        onCodeChanged(TextFieldValue(text = newText, selection = TextRange(newCursor)))
+    }
+
+    fun jumpToIssue(issue: ValidationIssue) {
+        _uiState.update { state ->
+            val targetFile = state.project.files.firstOrNull { it.name == issue.fileName }
+                ?: state.activeFile
+                ?: return@update state
+
+            val offset = lineColumnToOffset(targetFile.content, issue.line, issue.column)
+            state.copy(
+                selectedTab = StudioTab.EDITOR,
+                activeFileId = targetFile.id,
+                scrollToLineTrigger = issue.line,
+                editorValue = TextFieldValue(
+                    text = targetFile.content,
+                    selection = TextRange(offset)
+                )
+            )
+        }
+    }
+
+    fun consumeScrollTrigger() {
+        _uiState.update { it.copy(scrollToLineTrigger = null) }
+    }
+
+    fun revalidateProject() {
+        _uiState.update { state ->
+            val reports = validateAllFiles(state.project)
+            state.copy(
+                reportsByFile = reports,
+                statusMessage = "Validación completada: \${reports.values.sumOf { it.errorCount }} errores."
+            )
+        }
+    }
+
+    fun toggleFileInBundle(fileId: String) {
+        _uiState.update { state ->
+            val updatedFiles = state.project.files.map {
+                if (it.id == fileId) it.copy(includeInBundle = !it.includeInBundle) else it
+            }
+            val updatedProject = state.project.copy(files = updatedFiles)
+            state.copy(
+                project = updatedProject,
+                bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify)
+            )
+        }
+    }
+
+    fun setBundleMinify(minify: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                bundleMinify = minify,
+                bundleResult = bundler.bundle(state.project.files, minify)
+            )
+        }
+    }
+
+    fun setBundleOutputName(name: String) {
+        _uiState.update { it.copy(bundleOutputName = name) }
+    }
+
+    fun setGameMode(mode: T6GameMode) {
+        _uiState.update { state ->
+            state.copy(project = state.project.copy(gameMode = mode))
+        }
+    }
+
+    fun setExportFolder(context: Context, treeUri: Uri) {
+        val folderName = SafExporter.persistFolderPermission(context, treeUri)
+        _uiState.update {
+            it.copy(
+                exportFolderUri = treeUri,
+                exportFolderName = folderName,
+                statusMessage = "Carpeta seleccionada: $folderName"
+            )
+        }
+    }
+
+    fun exportBundledGsc(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta de destino.") }
+            return
+        }
+
+        val bundle = bundler.bundle(state.project.files, state.bundleMinify)
+        if (bundle.outputCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para empaquetar.") }
+            return
+        }
+
+        val result = SafExporter.exportGscFile(
+            context = context,
+            treeUri = uri,
+            rawFileName = state.bundleOutputName,
+            content = bundle.outputCode
+        )
+
+        result.onSuccess { exportedPath ->
+            _uiState.update {
+                it.copy(
+                    bundleResult = bundle,
+                    statusMessage = "Exportado correctamente: $exportedPath"
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al exportar: \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun loadTemplate(template: T6MenuTemplate) {
+        val freshFiles = template.project.files.map { it.copy() }
+        val newProject = template.project.copy(files = freshFiles)
+        val firstFile = freshFiles.first()
+        val reports = validateAllFiles(newProject)
+        val bundle = bundler.bundle(freshFiles, _uiState.value.bundleMinify)
+
+        _uiState.update {
+            it.copy(
+                selectedTab = StudioTab.EDITOR,
+                project = newProject,
+                activeFileId = firstFile.id,
+                editorValue = TextFieldValue(firstFile.content),
+                reportsByFile = reports,
+                bundleResult = bundle,
+                statusMessage = "Plantilla '\${template.title}' cargada en el editor."
+            )
+        }
+    }
+
+    fun clearStatusMessage() {
+        _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    private fun validateAllFiles(project: GscProject): Map<String, GscValidationReport> {
+        return validator.validateProject(
+            project.files.map { Triple(it.name, it.content, it.isEntryPoint) }
+        )
+    }
+
+    private fun lineColumnToOffset(text: String, targetLine: Int, targetColumn: Int): Int {
+        var line = 1
+        var col = 1
+        for (i in text.indices) {
+            if (line == targetLine && col == targetColumn) return i
+            if (text[i] == '\\n') {
+                if (line == targetLine) return i
+                line++
+                col = 1
+            } else {
+                col++
+            }
+        }
+        return text.length
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/ui/screens/EditorScreen.kt',
+    category: 'UI Compose',
+    description: 'Pantalla del editor GSC con autocompletado, importación SAF, asistente de opciones y divisor seguro.',
+    content: `package com.t6gsc.studio.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.t6gsc.studio.engine.gsc.autocomplete.AutocompleteSuggestion
+import com.t6gsc.studio.engine.gsc.templates.T6OptionKind
+import com.t6gsc.studio.ui.components.GscSyntaxVisualTransformation
+import com.t6gsc.studio.ui.theme.T6Colors
+import com.t6gsc.studio.ui.viewmodel.StudioUiState
+import com.t6gsc.studio.ui.viewmodel.StudioViewModel
+
+@Composable
+fun EditorScreen(
+    state: StudioUiState,
+    viewModel: StudioViewModel,
+    onOpenValidator: () -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+
+    var showNewFileDialog by remember { mutableStateOf(false) }
+    var newFileName by remember { mutableStateOf("helpers.gsc") }
+
+    var showOptionDialog by remember { mutableStateOf(false) }
+    var optMenuId by remember { mutableStateOf("Principal") }
+    var optLabel by remember { mutableStateOf("Super Salto") }
+    var optFunc by remember { mutableStateOf("toggleSuperJump") }
+    var optKind by remember { mutableStateOf(T6OptionKind.TOGGLE) }
+    var optExtra by remember { mutableStateOf("") }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importGscFile(context, uri)
+        }
+    }
+
+    val syntaxTransform = remember { GscSyntaxVisualTransformation() }
+    val verticalScroll = rememberScrollState()
+    val horizontalScroll = rememberScrollState()
+
+    LaunchedEffect(state.scrollToLineTrigger) {
+        val targetLine = state.scrollToLineTrigger ?: return@LaunchedEffect
+        val linePx = with(density) { 19.sp.toPx() }
+        val targetScroll = ((targetLine - 3).coerceAtLeast(0) * linePx).toInt()
+        verticalScroll.animateScrollTo(targetScroll)
+        viewModel.consumeScrollTrigger()
+    }
+
+    val linesCount = remember(state.editorValue.text) {
+        state.editorValue.text.count { it == '\\n' } + 1
+    }
+
+    val activeFileReport = state.activeFile?.let { state.reportsByFile[it.name] }
+    val errorLines = remember(activeFileReport) {
+        activeFileReport?.issues?.map { it.line }?.toSet() ?: emptySet()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(T6Colors.Background)
+    ) {
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(T6Colors.Surface)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(state.project.files, key = { it.id }) { file ->
+                val isSelected = file.id == state.activeFile?.id
+                val fileErrors = state.reportsByFile[file.name]?.errorCount ?: 0
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isSelected) T6Colors.PrimaryOrange.copy(alpha = 0.2f) else T6Colors.Background,
+                    modifier = Modifier
+                        .border(
+                            1.dp,
+                            if (isSelected) T6Colors.PrimaryOrange else T6Colors.Border,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .clickable { viewModel.selectFile(file.id) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = file.name,
+                            color = if (isSelected) T6Colors.PrimaryOrange else T6Colors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                        )
+                        if (fileErrors > 0) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "$fileErrors",
+                                color = T6Colors.ErrorRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (state.project.files.size > 1) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Eliminar archivo",
+                                tint = T6Colors.TextMuted,
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clickable { viewModel.deleteFile(file.id) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                IconButton(onClick = { showNewFileDialog = true }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Add, contentDescription = "Nuevo archivo .gsc", tint = T6Colors.AccentCyan)
+                }
+            }
+            item {
+                IconButton(
+                    onClick = { importLauncher.launch(arrayOf("*/*")) },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(Icons.Default.FileOpen, contentDescription = "Importar .gsc", tint = T6Colors.AccentCyan)
+                }
+            }
+            item {
+                IconButton(onClick = { showOptionDialog = true }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.AutoFixHigh, contentDescription = "Añadir opción de menú", tint = T6Colors.PrimaryOrange)
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(T6Colors.EditorBg)
+                .clickable { onOpenValidator() }
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val hasErrors = state.totalErrors > 0
+                Icon(
+                    imageVector = if (hasErrors) Icons.Default.Error else Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    tint = if (hasErrors) T6Colors.ErrorRed else T6Colors.SuccessGreen,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (hasErrors) {
+                        "\${state.totalErrors} errores • \${state.totalWarnings} avisos (tocar para ver)"
+                    } else {
+                        "Sintaxis válida • \${state.totalWarnings} avisos"
+                    },
+                    color = if (hasErrors) T6Colors.ErrorRed else T6Colors.SuccessGreen,
+                    fontSize = 12.sp
+                )
+            }
+            Text(
+                text = state.project.gameMode.plutoniumSubfolder,
+                color = T6Colors.AccentCyan,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        if (state.suggestions.isNotEmpty()) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(T6Colors.Surface)
+                    .padding(vertical = 4.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(state.suggestions, key = { "\${it.category}_\${it.label}" }) { item: AutocompleteSuggestion ->
+                    AssistChip(
+                        onClick = { viewModel.applySuggestion(item) },
+                        label = {
+                            Text(
+                                text = item.label,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            )
+                        },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = T6Colors.Background,
+                            labelColor = T6Colors.AccentCyan
+                        ),
+                        modifier = Modifier.height(30.dp)
+                    )
+                }
+            }
+        }
+
+        val quickTokens = listOf("{", "}", "(", ")", ";", "\\\\", "::", "self ", "thread ", "wait 0.05;")
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(T6Colors.Background)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items(quickTokens) { token ->
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = T6Colors.Surface,
+                    modifier = Modifier
+                        .border(1.dp, T6Colors.Border, RoundedCornerShape(6.dp))
+                        .clickable { viewModel.insertQuickText(token) }
+                ) {
+                    Text(
+                        text = token.trim(),
+                        color = T6Colors.TextPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(T6Colors.EditorBg)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(verticalScroll)
+                    .padding(vertical = 8.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(44.dp)
+                        .drawBehind {
+                            drawLine(
+                                color = T6Colors.Border,
+                                start = Offset(size.width, 0f),
+                                end = Offset(size.width, size.height),
+                                strokeWidth = 1.dp.toPx()
+                            )
+                        }
+                        .padding(end = 6.dp),
+                    horizontalAlignment = Alignment.End
+                ) {
+                    for (lineNum in 1..linesCount) {
+                        val isErrorLine = lineNum in errorLines
+                        Text(
+                            text = lineNum.toString(),
+                            color = if (isErrorLine) T6Colors.ErrorRed else T6Colors.TextMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            fontWeight = if (isErrorLine) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(horizontalScroll)
+                        .padding(horizontal = 10.dp)
+                ) {
+                    BasicTextField(
+                        value = state.editorValue,
+                        onValueChange = { viewModel.onCodeChanged(it) },
+                        visualTransformation = syntaxTransform,
+                        cursorBrush = SolidColor(T6Colors.PrimaryOrange),
+                        textStyle = TextStyle(
+                            color = T6Colors.TextPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        ),
+                        modifier = Modifier.widthIn(min = 600.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    if (showNewFileDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewFileDialog = false },
+            title = { Text("Nuevo archivo .gsc") },
+            text = {
+                OutlinedTextField(
+                    value = newFileName,
+                    onValueChange = { newFileName = it },
+                    label = { Text("Nombre del archivo") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.addNewFile(newFileName)
+                        showNewFileDialog = false
+                    }
+                ) {
+                    Text("Crear")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFileDialog = false }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    if (showOptionDialog) {
+        AlertDialog(
+            onDismissRequest = { showOptionDialog = false },
+            title = { Text("Añadir Opción al Mod Menú") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = optMenuId,
+                        onValueChange = { optMenuId = it },
+                        label = { Text("ID del Submenú (ej. Principal)") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = optLabel,
+                        onValueChange = { optLabel = it },
+                        label = { Text("Texto visible en menú") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = optFunc,
+                        onValueChange = { optFunc = it },
+                        label = { Text("Nombre de función GSC") },
+                        singleLine = true
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(T6OptionKind.entries) { kind ->
+                            FilterChip(
+                                selected = optKind == kind,
+                                onClick = { optKind = kind },
+                                label = { Text(kind.title, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    if (optKind == T6OptionKind.WEAPON || optKind == T6OptionKind.DVAR) {
+                        OutlinedTextField(
+                            value = optExtra,
+                            onValueChange = { optExtra = it },
+                            label = {
+                                Text(if (optKind == T6OptionKind.WEAPON) "Código arma (ej. an94_mp)" else "Nombre DVAR (ej. g_speed)")
+                            },
+                            singleLine = true
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.insertGeneratedOption(optMenuId, optLabel, optFunc, optKind, optExtra)
+                        showOptionDialog = false
+                    }
+                ) {
+                    Text("Insertar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOptionDialog = false }) { Text("Cancelar") }
+            }
+        )
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/ui/screens/ValidatorScreen.kt',
+    category: 'UI Compose',
+    description: 'Pantalla del Validador GSC con salto directo a línea y columna.',
+    content: `package com.t6gsc.studio.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.t6gsc.studio.engine.gsc.validator.IssueSeverity
+import com.t6gsc.studio.ui.theme.T6Colors
+import com.t6gsc.studio.ui.viewmodel.StudioUiState
+import com.t6gsc.studio.ui.viewmodel.StudioViewModel
+
+@Composable
+fun ValidatorScreen(
+    state: StudioUiState,
+    viewModel: StudioViewModel
+) {
+    val issues = state.allIssues
+    val totalFunctions = state.reportsByFile.values.sumOf { it.parseResult.functions.size }
+    val totalIncludes = state.reportsByFile.values.sumOf { it.parseResult.includes.size }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(T6Colors.Background)
+            .padding(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = "Diagnóstico GSC (T6)",
+                    color = T6Colors.TextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "$totalFunctions funciones • $totalIncludes includes en proyecto",
+                    color = T6Colors.TextMuted,
+                    fontSize = 12.sp
+                )
+            }
+
+            Button(
+                onClick = { viewModel.revalidateProject() },
+                colors = ButtonDefaults.buttonColors(containerColor = T6Colors.PrimaryOrange)
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Validar")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SummaryBadge(
+                title = "Errores",
+                count = state.totalErrors,
+                color = if (state.totalErrors > 0) T6Colors.ErrorRed else T6Colors.SuccessGreen,
+                modifier = Modifier.weight(1f)
+            )
+            SummaryBadge(
+                title = "Advertencias",
+                count = state.totalWarnings,
+                color = if (state.totalWarnings > 0) T6Colors.WarningAmber else T6Colors.AccentCyan,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (issues.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = T6Colors.Surface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, T6Colors.SuccessGreen.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = null,
+                        tint = T6Colors.SuccessGreen,
+                        modifier = Modifier.size(44.dp)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "¡Todo limpio! No se detectaron errores ni faltantes.",
+                        color = T6Colors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Tu mod menú está listo para empaquetarse.",
+                        color = T6Colors.TextMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(issues) { issue ->
+                    val isError = issue.severity == IssueSeverity.ERROR
+                    val accent = if (isError) T6Colors.ErrorRed else T6Colors.WarningAmber
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = T6Colors.Surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .clickable { viewModel.jumpToIssue(issue) }
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = if (isError) Icons.Default.Error else Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "\${issue.fileName} • Línea \${issue.line}, Col \${issue.column}",
+                                        color = accent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                                Text(
+                                    text = "Ir ->",
+                                    color = T6Colors.AccentCyan,
+                                    fontSize = 11.sp
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = issue.message,
+                                color = T6Colors.TextPrimary,
+                                fontSize = 13.sp
+                            )
+
+                            if (!issue.suggestion.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Sugerencia: \${issue.suggestion}",
+                                    color = T6Colors.TextMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SummaryBadge(
+    title: String,
+    count: Int,
+    color: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = T6Colors.Surface,
+        modifier = modifier.border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(text = title, color = T6Colors.TextMuted, fontSize = 12.sp)
+            Text(
+                text = count.toString(),
+                color = color,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/ui/screens/BundlerExportScreen.kt',
+    category: 'UI Compose',
+    description: 'Pantalla de empaquetado, minificación y exportación SAF a Plutonium T6.',
+    content: `package com.t6gsc.studio.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.ui.theme.T6Colors
+import com.t6gsc.studio.ui.viewmodel.StudioUiState
+import com.t6gsc.studio.ui.viewmodel.StudioViewModel
+
+@Composable
+fun BundlerExportScreen(
+    state: StudioUiState,
+    viewModel: StudioViewModel
+) {
+    val context = LocalContext.current
+    val scrollState = rememberScrollState()
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.setExportFolder(context, uri)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(T6Colors.Background)
+            .verticalScroll(scrollState)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "Empaquetador y Exportación T6",
+            color = T6Colors.TextPrimary,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            T6GameMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = state.project.gameMode == mode,
+                    onClick = { viewModel.setGameMode(mode) },
+                    label = { Text(mode.label, fontSize = 12.sp) }
+                )
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = T6Colors.Surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, T6Colors.Border, RoundedCornerShape(10.dp))
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text(
+                    text = "Archivos incluidos en el .gsc final:",
+                    color = T6Colors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                state.project.files.forEach { file ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Checkbox(
+                            checked = file.includeInBundle,
+                            onCheckedChange = { viewModel.toggleFileInBundle(file.id) }
+                        )
+                        Text(
+                            text = file.name + if (file.isEntryPoint) " (Principal)" else "",
+                            color = T6Colors.TextPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = T6Colors.Surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, T6Colors.Border, RoundedCornerShape(10.dp))
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Minificar código",
+                            color = T6Colors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Elimina comentarios y espacios extra manteniendo strings e #include.",
+                            color = T6Colors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = state.bundleMinify,
+                        onCheckedChange = { viewModel.setBundleMinify(it) }
+                    )
+                }
+
+                OutlinedTextField(
+                    value = state.bundleOutputName,
+                    onValueChange = { viewModel.setBundleOutputName(it) },
+                    label = { Text("Nombre del archivo final (.gsc)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text(
+                    text = "Tamaño: \${state.bundleResult.originalCharCount} -> \${state.bundleResult.finalCharCount} bytes • \${state.bundleResult.uniqueIncludesCount} #includes únicos",
+                    color = T6Colors.AccentCyan,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = T6Colors.Surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, T6Colors.Border, RoundedCornerShape(10.dp))
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Carpeta destino: \${state.exportFolderName ?: "Ninguna seleccionada"}",
+                    color = T6Colors.TextPrimary,
+                    fontSize = 13.sp
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = { folderPickerLauncher.launch(null) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Elegir carpeta")
+                    }
+
+                    Button(
+                        onClick = { viewModel.exportBundledGsc(context) },
+                        colors = ButtonDefaults.buttonColors(containerColor = T6Colors.PrimaryOrange),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Exportar .gsc")
+                    }
+                }
+
+                Text(
+                    text = "Plutonium T6 (PC): copia el archivo exportado dentro de " +
+                        "%localappdata%\\\\Plutonium\\\\storage\\\\t6\\\\\${state.project.gameMode.plutoniumSubfolder}\\\\",
+                    color = T6Colors.TextMuted,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        Text(
+            text = "Vista previa del .gsc empaquetado:",
+            color = T6Colors.TextMuted,
+            fontSize = 12.sp
+        )
+
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = T6Colors.EditorBg,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(240.dp)
+                .border(1.dp, T6Colors.Border, RoundedCornerShape(8.dp))
+        ) {
+            val previewVScroll = rememberScrollState()
+            val previewHScroll = rememberScrollState()
+            Text(
+                text = state.bundleResult.outputCode.ifBlank { "// Sin contenido para mostrar" },
+                color = T6Colors.TextPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .padding(10.dp)
+                    .verticalScroll(previewVScroll)
+                    .horizontalScroll(previewHScroll)
+            )
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/ui/screens/TemplatesScreen.kt',
+    category: 'UI Compose',
+    description: 'Selector de plantillas MP/Bots y Zombies T6.',
+    content: `package com.t6gsc.studio.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplates
+import com.t6gsc.studio.ui.theme.T6Colors
+import com.t6gsc.studio.ui.viewmodel.StudioViewModel
+
+@Composable
+fun TemplatesScreen(viewModel: StudioViewModel) {
+    val templates = T6MenuTemplates.allTemplates
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(T6Colors.Background)
+            .padding(12.dp)
+    ) {
+        Text(
+            text = "Plantillas Mod Menú T6",
+            color = T6Colors.TextPrimary,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "Pensadas para partidas privadas, bots o Zombies local en Plutonium T6.",
+            color = T6Colors.TextMuted,
+            fontSize = 12.sp
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(templates, key = { it.id }) { tpl ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = T6Colors.Surface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, T6Colors.Border, RoundedCornerShape(12.dp))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            text = tpl.title,
+                            color = T6Colors.PrimaryOrange,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = tpl.subtitle,
+                            color = T6Colors.TextPrimary,
+                            fontSize = 13.sp
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Controles: \${tpl.controlsSummary}",
+                            color = T6Colors.AccentCyan,
+                            fontSize = 11.sp
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Archivos: \${tpl.project.files.joinToString(", ") { it.name }}",
+                            color = T6Colors.TextMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = { viewModel.loadTemplate(tpl) },
+                            colors = ButtonDefaults.buttonColors(containerColor = T6Colors.PrimaryOrange),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Cargar plantilla en el editor")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/MainActivity.kt',
+    category: 'UI Compose',
+    description: 'Actividad principal Compose con navegación de 4 pestañas.',
+    content: `package com.t6gsc.studio
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.DashboardCustomize
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.t6gsc.studio.ui.screens.BundlerExportScreen
+import com.t6gsc.studio.ui.screens.EditorScreen
+import com.t6gsc.studio.ui.screens.TemplatesScreen
+import com.t6gsc.studio.ui.screens.ValidatorScreen
+import com.t6gsc.studio.ui.theme.T6Colors
+import com.t6gsc.studio.ui.theme.T6GscStudioTheme
+import com.t6gsc.studio.ui.viewmodel.StudioTab
+import com.t6gsc.studio.ui.viewmodel.StudioViewModel
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            T6GscStudioTheme {
+                T6GscStudioApp()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
+    val state by studioViewModel.uiState.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.statusMessage) {
+        val msg = state.statusMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            studioViewModel.clearStatusMessage()
+        }
+    }
+
+    Scaffold(
+        containerColor = T6Colors.Background,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = "T6 GSC Studio",
+                        color = T6Colors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = T6Colors.Surface
+                )
+            )
+        },
+        bottomBar = {
+            NavigationBar(containerColor = T6Colors.Surface) {
+                StudioTab.entries.forEach { tab ->
+                    val icon = when (tab) {
+                        StudioTab.EDITOR -> Icons.Default.Code
+                        StudioTab.VALIDATOR -> Icons.Default.BugReport
+                        StudioTab.BUNDLER -> Icons.Default.Inventory2
+                        StudioTab.TEMPLATES -> Icons.Default.DashboardCustomize
+                    }
+                    NavigationBarItem(
+                        selected = state.selectedTab == tab,
+                        onClick = { studioViewModel.selectTab(tab) },
+                        icon = { Icon(icon, contentDescription = tab.title) },
+                        label = { Text(tab.title, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (state.selectedTab) {
+                StudioTab.EDITOR -> EditorScreen(
+                    state = state,
+                    viewModel = studioViewModel,
+                    onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
+                )
+                StudioTab.VALIDATOR -> ValidatorScreen(
+                    state = state,
+                    viewModel = studioViewModel
+                )
+                StudioTab.BUNDLER -> BundlerExportScreen(
+                    state = state,
+                    viewModel = studioViewModel
+                )
+                StudioTab.TEMPLATES -> TemplatesScreen(
+                    viewModel = studioViewModel
+                )
+            }
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/test/kotlin/com/t6gsc/studio/GscEngineTest.kt',
+    category: 'Tests',
+    description: 'Pruebas unitarias ejecutadas en GitHub Actions antes de generar el APK.',
+    content: `package com.t6gsc.studio
+
+import com.t6gsc.studio.data.model.GscFile
+import com.t6gsc.studio.engine.gsc.bundler.GscBundler
+import com.t6gsc.studio.engine.gsc.lexer.GscLexer
+import com.t6gsc.studio.engine.gsc.lexer.GscTokenType
+import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplates
+import com.t6gsc.studio.engine.gsc.validator.GscValidator
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class GscEngineTest {
+
+    private val lexer = GscLexer()
+    private val validator = GscValidator()
+    private val bundler = GscBundler()
+
+    @Test
+    fun \`lexer reconoce directivas, comentarios dev y cadenas sin cerrar\`() {
+        val code = """
+            #include maps\\\\mp\\\\_utility;
+            /# bloque dev #/
+            init()
+            {
+                self iPrintLn("sin cerrar);
+            }
+        """.trimIndent()
+
+        val result = lexer.tokenize(code)
+        assertTrue(result.tokens.any { it.type == GscTokenType.DIRECTIVE && it.lexeme == "#include" })
+        assertTrue(result.tokens.any { it.type == GscTokenType.COMMENT_DEV })
+        assertEquals(1, result.errors.size)
+        assertEquals(5, result.errors.first().line)
+    }
+
+    @Test
+    fun \`validador detecta llave sin cerrar y punto y coma faltante con linea\`() {
+        val code = """
+            init()
+            {
+                self iPrintLn("Hola")
+                wait 0.05;
+        """.trimIndent()
+
+        val report = validator.validate("test.gsc", code)
+        val codes = report.issues.map { it.code }
+        assertTrue("Debe detectar ';' faltante", "MISSING_SEMICOLON" in codes)
+        assertTrue("Debe detectar '{' sin cerrar", "UNCLOSED_DELIMITER" in codes)
+    }
+
+    @Test
+    fun \`validador detecta funcion no definida e include faltante\`() {
+        val code = """
+            init()
+            {
+                txt = self createFontString("objective", 1.5);
+                funcionInventada();
+            }
+        """.trimIndent()
+
+        val report = validator.validate("menu.gsc", code)
+        val codes = report.issues.map { it.code }
+        assertTrue("Debe pedir _hud_util", "MISSING_INCLUDE" in codes)
+        assertTrue("Debe detectar funcion no definida", "UNDEFINED_FUNCTION" in codes)
+    }
+
+    @Test
+    fun \`empaquetador deduplica includes y minifica sin romper strings\`() {
+        val f1 = GscFile(
+            name = "a.gsc",
+            isEntryPoint = true,
+            content = """
+                #include maps\\\\mp\\\\_utility;
+                // comentario a eliminar
+                init() { self iPrintLn("// esto NO es comentario"); }
+            """.trimIndent()
+        )
+        val f2 = GscFile(
+            name = "b.gsc",
+            content = """
+                #include maps\\\\mp\\\\_utility;
+                helper() { wait 0.05; }
+            """.trimIndent()
+        )
+
+        val bundled = bundler.bundle(listOf(f1, f2), minify = true)
+        assertEquals(1, bundled.uniqueIncludesCount)
+        assertTrue(bundled.outputCode.contains("\\"// esto NO es comentario\\""))
+        assertTrue(!bundled.outputCode.contains("comentario a eliminar"))
+    }
+
+    @Test
+    fun \`todas las plantillas T6 pasan la validacion con cero errores\`() {
+        for (tpl in T6MenuTemplates.allTemplates) {
+            val reports = validator.validateProject(
+                tpl.project.files.map { Triple(it.name, it.content, it.isEntryPoint) }
+            )
+            val totalErrors = reports.values.sumOf { it.errorCount }
+            assertEquals("La plantilla \${tpl.id} tuvo errores: \${reports.values.flatMap { it.issues }}", 0, totalErrors)
+        }
+    }
+}
+`,
+  },
+];
+
+export const ALL_ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
+  ...ANDROID_FILES_CORE,
+  ...ANDROID_FILES_ENGINE,
+  ...ANDROID_FILES_APP,
+];

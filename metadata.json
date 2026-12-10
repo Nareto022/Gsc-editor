@@ -1,0 +1,6 @@
+{
+  "name": "T6 GSC Studio",
+  "description": "Editor, validador, empaquetador y generador de mod menús GSC para Call of Duty: Black Ops 2 (T6), con proyecto Android y GitHub Actions listos para generar APK.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
