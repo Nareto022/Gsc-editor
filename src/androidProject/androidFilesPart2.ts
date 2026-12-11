@@ -13,6 +13,7 @@ enum class GscTokenType {
     IDENTIFIER,
     NUMBER,
     STRING,
+    ISTRING,
     OPERATOR,
     LBRACE,
     RBRACE,
@@ -67,8 +68,14 @@ class GscLexer {
             "if", "else", "for", "foreach", "in", "while", "do",
             "switch", "case", "default", "break", "continue", "return",
             "thread", "wait", "waittill", "waittillmatch", "waittillframeend",
-            "endon", "notify", "self", "level", "game", "anim",
+            "endon", "notify", "breakpoint", "self", "level", "game", "anim",
+            "world", "classes", "structs", "const", "size",
             "true", "false", "undefined", "is", "dev"
+        )
+        val THREE_CHAR_OPS = setOf("<<=", ">>=")
+        val TWO_CHAR_OPS = setOf(
+            "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=",
+            "<<", ">>", "&=", "|=", "^="
         )
     }
 
@@ -198,6 +205,41 @@ class GscLexer {
                 continue
             }
 
+            if (ch == '&' && index + 1 < length && source[index + 1] == '"') {
+                val start = index
+                val startLine = line
+                val startCol = column
+                index += 2
+                column += 2
+                var closed = false
+                while (index < length) {
+                    val c = source[index]
+                    if (c == '\\\\' && index + 1 < length) {
+                        index += 2
+                        column += 2
+                        continue
+                    }
+                    if (c == '"') {
+                        index++
+                        column++
+                        closed = true
+                        break
+                    }
+                    if (c == '\\n' || c == '\\r') {
+                        break
+                    }
+                    index++
+                    column++
+                }
+                if (!closed) {
+                    errors.add(GscLexError("Cadena localizada &\\"...\\" sin cerrar (\\")", startLine, startCol))
+                }
+                tokens.add(
+                    GscToken(GscTokenType.ISTRING, source.substring(start, index), startLine, startCol, start, index)
+                )
+                continue
+            }
+
             if (ch == '"') {
                 val start = index
                 val startLine = line
@@ -283,9 +325,19 @@ class GscLexer {
                 continue
             }
 
+            if (index + 2 < length) {
+                val threeChar = source.substring(index, index + 3)
+                if (threeChar in THREE_CHAR_OPS) {
+                    tokens.add(GscToken(GscTokenType.OPERATOR, threeChar, line, column, index, index + 3))
+                    index += 3
+                    column += 3
+                    continue
+                }
+            }
+
             if (index + 1 < length) {
                 val twoChar = source.substring(index, index + 2)
-                if (twoChar in setOf("==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=")) {
+                if (twoChar in TWO_CHAR_OPS) {
                     tokens.add(GscToken(GscTokenType.OPERATOR, twoChar, line, column, index, index + 2))
                     index += 2
                     column += 2
@@ -332,9 +384,24 @@ data class GscInclude(
     val usesForwardSlash: Boolean
 )
 
+data class GscAnimtree(
+    val name: String,
+    val line: Int,
+    val column: Int
+)
+
+enum class GscCallKind {
+    FUNCTION,
+    METHOD,
+    THREAD,
+    POINTER,
+    NAMESPACE
+}
+
 data class GscFunctionCall(
     val name: String,
     val namespace: String?,
+    val callKind: GscCallKind,
     val isThreaded: Boolean,
     val isPointerReference: Boolean,
     val line: Int,
@@ -345,6 +412,7 @@ data class GscFunctionDecl(
     val name: String,
     val params: List<String>,
     val line: Int,
+    val endLine: Int,
     val column: Int,
     val calls: List<GscFunctionCall>
 )
@@ -360,6 +428,7 @@ data class GscSyntaxIssue(
 
 data class GscParseResult(
     val includes: List<GscInclude>,
+    val animtrees: List<GscAnimtree>,
     val functions: List<GscFunctionDecl>,
     val topLevelCalls: List<GscFunctionCall>,
     val syntaxIssues: List<GscSyntaxIssue>
@@ -385,6 +454,7 @@ class GscParser {
     )
 
     private val controlKeywordsWithHeader = setOf("if", "for", "foreach", "while", "switch")
+    private val entityKeywords = setOf("self", "level", "game", "anim", "world")
 
     fun parse(rawTokens: List<GscToken>): GscParseResult {
         val tokens = rawTokens.filter {
@@ -394,6 +464,7 @@ class GscParser {
         }
 
         val includes = mutableListOf<GscInclude>()
+        val animtrees = mutableListOf<GscAnimtree>()
         val functions = mutableListOf<GscFunctionDecl>()
         val topLevelCalls = mutableListOf<GscFunctionCall>()
         val issues = mutableListOf<GscSyntaxIssue>()
@@ -410,10 +481,16 @@ class GscParser {
             }
 
             if (token.type == GscTokenType.DIRECTIVE) {
-                if (token.lexeme.equals("#include", ignoreCase = true)) {
-                    i = parseIncludeDirective(tokens, i, includes, issues)
-                } else {
-                    i = skipUntilSemicolonOrNewline(tokens, i + 1)
+                when {
+                    token.lexeme.equals("#include", ignoreCase = true) -> {
+                        i = parseIncludeDirective(tokens, i, includes, issues)
+                    }
+                    token.lexeme.equals("#using_animtree", ignoreCase = true) -> {
+                        i = parseUsingAnimtreeDirective(tokens, i, animtrees, issues)
+                    }
+                    else -> {
+                        i = skipUntilSemicolonOrNewline(tokens, i + 1)
+                    }
                 }
                 continue
             }
@@ -428,6 +505,11 @@ class GscParser {
                             val params = extractParamNames(tokens, next + 1, closeParen)
                             val closeBrace = findMatchingBrace(tokens, afterParen)
                             val bodyEnd = if (closeBrace != -1) closeBrace else tokens.lastIndex
+                            val endLine = if (closeBrace != -1) {
+                                tokens[closeBrace].line
+                            } else {
+                                tokens.getOrNull((bodyEnd - 1).coerceAtLeast(afterParen))?.line ?: token.line
+                            }
 
                             val bodyTokens = tokens.subList(afterParen + 1, bodyEnd)
                             val calls = extractCallsInBody(bodyTokens)
@@ -438,6 +520,7 @@ class GscParser {
                                     name = token.lexeme,
                                     params = params,
                                     line = token.line,
+                                    endLine = endLine,
                                     column = token.column,
                                     calls = calls
                                 )
@@ -457,6 +540,7 @@ class GscParser {
                         GscFunctionCall(
                             name = token.lexeme,
                             namespace = null,
+                            callKind = GscCallKind.FUNCTION,
                             isThreaded = false,
                             isPointerReference = false,
                             line = token.line,
@@ -469,7 +553,7 @@ class GscParser {
             i++
         }
 
-        return GscParseResult(includes, functions, topLevelCalls, issues)
+        return GscParseResult(includes, animtrees, functions, topLevelCalls, issues)
     }
 
     private fun checkBalancedDelimiters(tokens: List<GscToken>, issues: MutableList<GscSyntaxIssue>) {
@@ -616,6 +700,54 @@ class GscParser {
         return i
     }
 
+    private fun parseUsingAnimtreeDirective(
+        tokens: List<GscToken>,
+        startIndex: Int,
+        animtrees: MutableList<GscAnimtree>,
+        issues: MutableList<GscSyntaxIssue>
+    ): Int {
+        val directive = tokens[startIndex]
+        var i = startIndex + 1
+        var animtreeName = ""
+        var lastToken = directive
+        var foundSemicolon = false
+
+        while (i < tokens.size) {
+            val t = tokens[i]
+            if (t.type == GscTokenType.SEMICOLON) {
+                foundSemicolon = true
+                i++
+                break
+            }
+            if (t.type == GscTokenType.NEWLINE || t.type == GscTokenType.EOF) {
+                break
+            }
+            if (t.type == GscTokenType.STRING && animtreeName.isEmpty()) {
+                animtreeName = t.lexeme.removePrefix("\\"").removeSuffix("\\"")
+            }
+            lastToken = t
+            i++
+        }
+
+        if (animtreeName.isNotEmpty()) {
+            animtrees.add(GscAnimtree(animtreeName, directive.line, directive.column))
+        }
+
+        if (!foundSemicolon) {
+            issues.add(
+                GscSyntaxIssue(
+                    code = "MISSING_SEMICOLON",
+                    message = "Falta ';' al final de la directiva #using_animtree.",
+                    line = lastToken.line,
+                    column = lastToken.column + lastToken.lexeme.length,
+                    suggestion = "Ejemplo: #using_animtree(\\"generic_human\\");"
+                )
+            )
+        }
+
+        return i
+    }
+
     private fun checkMissingSemicolons(
         bodyTokens: List<GscToken>,
         issues: MutableList<GscSyntaxIssue>
@@ -662,6 +794,10 @@ class GscParser {
             if (parenDepth != 0 || bracketDepth != 0 || pendingControlHeader) continue
             if (!isStatementTerminable(current)) continue
 
+            if (next != null && next.type == GscTokenType.OPERATOR && next.lexeme == ":") {
+                continue
+            }
+
             if (next == null || next.type == GscTokenType.RBRACE) {
                 if (!wasJustControlHeader(significant, idx) && !current.lexeme.equals("else", ignoreCase = true)) {
                     issues.add(
@@ -696,6 +832,7 @@ class GscParser {
             GscTokenType.IDENTIFIER,
             GscTokenType.NUMBER,
             GscTokenType.STRING,
+            GscTokenType.ISTRING,
             GscTokenType.RPAREN,
             GscTokenType.RBRACKET -> true
             GscTokenType.OPERATOR -> token.lexeme == "++" || token.lexeme == "--"
@@ -724,7 +861,9 @@ class GscParser {
         if (next.type == GscTokenType.OPERATOR) {
             return next.lexeme != "!" && next.lexeme != "~"
         }
-        if (next.type == GscTokenType.KEYWORD && next.lexeme.equals("else", ignoreCase = true)) {
+        if (next.type == GscTokenType.KEYWORD &&
+            (next.lexeme.equals("else", ignoreCase = true) || next.lexeme.equals("while", ignoreCase = true))
+        ) {
             return true
         }
         return false
@@ -758,6 +897,17 @@ class GscParser {
         return false
     }
 
+    private fun isMethodReceiverToken(token: GscToken?): Boolean {
+        if (token == null) return false
+        if (token.type == GscTokenType.IDENTIFIER ||
+            token.type == GscTokenType.RPAREN ||
+            token.type == GscTokenType.RBRACKET
+        ) {
+            return true
+        }
+        return token.type == GscTokenType.KEYWORD && token.lexeme.lowercase() in entityKeywords
+    }
+
     private fun extractCallsInBody(bodyTokens: List<GscToken>): List<GscFunctionCall> {
         val tokens = bodyTokens.filter { it.type != GscTokenType.NEWLINE && it.type != GscTokenType.EOF }
         val calls = mutableListOf<GscFunctionCall>()
@@ -772,13 +922,21 @@ class GscParser {
                 val afterTarget = i + 2
                 val isCall = afterTarget < tokens.size && tokens[afterTarget].type == GscTokenType.LPAREN
                 val isThreaded = isPrecededByThread(tokens, if (namespace != null) i - 1 else i)
+                val isPointerReference = !isCall && namespace == null
+                val callKind = when {
+                    namespace != null -> GscCallKind.NAMESPACE
+                    isPointerReference -> GscCallKind.POINTER
+                    isThreaded -> GscCallKind.THREAD
+                    else -> GscCallKind.FUNCTION
+                }
 
                 calls.add(
                     GscFunctionCall(
                         name = target.lexeme,
                         namespace = namespace,
+                        callKind = callKind,
                         isThreaded = isThreaded,
-                        isPointerReference = !isCall && namespace == null,
+                        isPointerReference = isPointerReference,
                         line = target.line,
                         column = target.column
                     )
@@ -791,10 +949,17 @@ class GscParser {
                 val prev = if (i > 0) tokens[i - 1] else null
                 if (prev?.type != GscTokenType.DOUBLE_COLON) {
                     val isThreaded = prev?.type == GscTokenType.KEYWORD && prev.lexeme.equals("thread", ignoreCase = true)
+                    val isMethod = !isThreaded && isMethodReceiverToken(prev)
+                    val callKind = when {
+                        isThreaded -> GscCallKind.THREAD
+                        isMethod -> GscCallKind.METHOD
+                        else -> GscCallKind.FUNCTION
+                    }
                     calls.add(
                         GscFunctionCall(
                             name = t.lexeme,
                             namespace = null,
+                            callKind = callKind,
                             isThreaded = isThreaded,
                             isPointerReference = false,
                             line = t.line,
@@ -1555,6 +1720,9 @@ class GscBundler(private val lexer: GscLexer = GscLexer()) {
             nextType == GscTokenType.NUMBER
 
         if (prevIsWord && nextIsWord) return true
+        if (prevType == GscTokenType.KEYWORD && (nextType == GscTokenType.STRING || nextType == GscTokenType.ISTRING)) {
+            return true
+        }
 
         if (prevType == GscTokenType.OPERATOR && nextType == GscTokenType.OPERATOR) {
             if ((prevLexeme == "+" && nextLexeme == "+") ||
@@ -1565,6 +1733,581 @@ class GscBundler(private val lexer: GscLexer = GscLexer()) {
             }
         }
         return false
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/engine/gsc/binary/T6GscObjInspector.kt',
+    category: 'Motor GSC',
+    description: 'Inspector de cabeceras binarias T6 GSC_OBJ y ScriptFile estilo gsc-tool.',
+    content: `package com.t6gsc.studio.engine.gsc.binary
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+enum class T6BinaryKind {
+    GSC_OBJ_V6,
+    GSC_OBJ_V5,
+    GSC_SCRIPTFILE,
+    BINARY_UNKNOWN,
+    RAW_TEXT
+}
+
+data class T6GscObjInfo(
+    val kind: T6BinaryKind,
+    val isCompiledBinary: Boolean,
+    val magicHex: String,
+    val version: Int?,
+    val sourceCrc: Long?,
+    val sourceCrcHex: String?,
+    val scriptName: String?,
+    val csegOffset: Long?,
+    val csegSize: Long?,
+    val exportsCount: Int?,
+    val importsCount: Int?,
+    val fixupCount: Int?,
+    val includeCount: Int?,
+    val animtreeCount: Int?,
+    val flags: Int?,
+    val compressedLen: Long?,
+    val uncompressedLen: Long?,
+    val bytecodeLen: Long?,
+    val previewStrings: List<String>,
+    val summaryText: String
+)
+
+object T6GscObjInspector {
+
+    fun inspect(bytes: ByteArray, fileName: String = "script.gsc"): T6GscObjInfo {
+        val magicHex = bytes.take(8).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+
+        val isT6ObjMagic = bytes.size >= 8 &&
+            bytes[0] == 0x80.toByte() &&
+            bytes[1] == 0x47.toByte() &&
+            bytes[2] == 0x53.toByte() &&
+            bytes[3] == 0x43.toByte() &&
+            bytes[4] == 0x0D.toByte() &&
+            bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x00.toByte()
+
+        if (isT6ObjMagic && bytes.size >= 64) {
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val version = bytes[7].toInt() and 0xFF
+            val kind = if (version == 5) T6BinaryKind.GSC_OBJ_V5 else T6BinaryKind.GSC_OBJ_V6
+            val sourceCrc = buf.getInt(0x08).toLong() and 0xFFFFFFFFL
+            val sourceCrcHex = "0x%08X".format(sourceCrc)
+            val csegOffset = buf.getInt(0x14).toLong() and 0xFFFFFFFFL
+            val csegSize = buf.getInt(0x2C).toLong() and 0xFFFFFFFFL
+            val nameOffset = buf.getShort(0x30).toInt() and 0xFFFF
+            val exportsCount = buf.getShort(0x34).toInt() and 0xFFFF
+            val importsCount = buf.getShort(0x36).toInt() and 0xFFFF
+            val fixupCount = buf.getShort(0x38).toInt() and 0xFFFF
+            val includeCount = bytes[0x3C].toInt() and 0xFF
+            val animtreeCount = bytes[0x3D].toInt() and 0xFF
+            val flags = bytes[0x3E].toInt() and 0xFF
+            val scriptName = readAsciiCString(bytes, nameOffset)
+            val scanEnd = if (csegOffset in 65 until bytes.size.toLong()) {
+                csegOffset.toInt()
+            } else {
+                minOf(bytes.size, 1024)
+            }
+            val previewStrings = extractReadableStrings(bytes, 64, scanEnd, 8)
+
+            val parts = buildList {
+                add("Bytecode T6 GSC_OBJ v$version ($fileName)")
+                if (scriptName != null) add("ruta=$scriptName")
+                add("CRC=$sourceCrcHex")
+                add("cseg=$csegSize B")
+                add("exports=$exportsCount")
+                add("imports=$importsCount")
+                add("includes=$includeCount")
+                if (animtreeCount > 0) add("animtrees=$animtreeCount")
+            }
+
+            return T6GscObjInfo(
+                kind = kind,
+                isCompiledBinary = true,
+                magicHex = magicHex,
+                version = version,
+                sourceCrc = sourceCrc,
+                sourceCrcHex = sourceCrcHex,
+                scriptName = scriptName,
+                csegOffset = csegOffset,
+                csegSize = csegSize,
+                exportsCount = exportsCount,
+                importsCount = importsCount,
+                fixupCount = fixupCount,
+                includeCount = includeCount,
+                animtreeCount = animtreeCount,
+                flags = flags,
+                compressedLen = null,
+                uncompressedLen = null,
+                bytecodeLen = null,
+                previewStrings = previewStrings,
+                summaryText = "\${parts.joinToString(" · ")}. Descompila con: gsc-tool -m decomp -g t6 -s pc $fileName"
+            )
+        }
+
+        val isGscScriptFile = bytes.size >= 16 &&
+            bytes[0] == 0x47.toByte() &&
+            bytes[1] == 0x53.toByte() &&
+            bytes[2] == 0x43.toByte() &&
+            bytes[3] == 0x00.toByte()
+
+        if (isGscScriptFile) {
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val compressedLen = buf.getInt(0x04).toLong() and 0xFFFFFFFFL
+            val uncompressedLen = buf.getInt(0x08).toLong() and 0xFFFFFFFFL
+            val bytecodeLen = buf.getInt(0x0C).toLong() and 0xFFFFFFFFL
+
+            return T6GscObjInfo(
+                kind = T6BinaryKind.GSC_SCRIPTFILE,
+                isCompiledBinary = true,
+                magicHex = magicHex,
+                version = null,
+                sourceCrc = null,
+                sourceCrcHex = null,
+                scriptName = null,
+                csegOffset = null,
+                csegSize = null,
+                exportsCount = null,
+                importsCount = null,
+                fixupCount = null,
+                includeCount = null,
+                animtreeCount = null,
+                flags = null,
+                compressedLen = compressedLen,
+                uncompressedLen = uncompressedLen,
+                bytecodeLen = bytecodeLen,
+                previewStrings = emptyList(),
+                summaryText = "Contenedor GSC\\\\0 ScriptFile ($fileName) · comp=$compressedLen B · raw=$uncompressedLen B · bytecode=$bytecodeLen B. Descompila con: gsc-tool -m decomp -g t6 -s pc $fileName"
+            )
+        }
+
+        val hasNullBytes = bytes.take(512).any { it == 0.toByte() }
+        if (hasNullBytes) {
+            return T6GscObjInfo(
+                kind = T6BinaryKind.BINARY_UNKNOWN,
+                isCompiledBinary = true,
+                magicHex = magicHex,
+                version = null,
+                sourceCrc = null,
+                sourceCrcHex = null,
+                scriptName = null,
+                csegOffset = null,
+                csegSize = null,
+                exportsCount = null,
+                importsCount = null,
+                fixupCount = null,
+                includeCount = null,
+                animtreeCount = null,
+                flags = null,
+                compressedLen = null,
+                uncompressedLen = null,
+                bytecodeLen = null,
+                previewStrings = emptyList(),
+                summaryText = "'$fileName' es bytecode binario compilado (magic $magicHex). Descompílalo primero con: gsc-tool -m decomp -g t6 -s pc $fileName"
+            )
+        }
+
+        return T6GscObjInfo(
+            kind = T6BinaryKind.RAW_TEXT,
+            isCompiledBinary = false,
+            magicHex = magicHex,
+            version = null,
+            sourceCrc = null,
+            sourceCrcHex = null,
+            scriptName = null,
+            csegOffset = null,
+            csegSize = null,
+            exportsCount = null,
+            importsCount = null,
+            fixupCount = null,
+            includeCount = null,
+            animtreeCount = null,
+            flags = null,
+            compressedLen = null,
+            uncompressedLen = null,
+            bytecodeLen = null,
+            previewStrings = emptyList(),
+            summaryText = "'$fileName' es código fuente GSC legible (\${bytes.size} B)."
+        )
+    }
+
+    private fun readAsciiCString(bytes: ByteArray, offset: Int, maxLen: Int = 192): String? {
+        if (offset <= 0 || offset >= bytes.size) return null
+        var end = offset
+        val limit = minOf(bytes.size, offset + maxLen)
+        while (end < limit && bytes[end] != 0.toByte()) {
+            val b = bytes[end].toInt() and 0xFF
+            if (b < 0x20 || b > 0x7E) return null
+            end++
+        }
+        if (end == offset) return null
+        return String(bytes, offset, end - offset, Charsets.US_ASCII)
+    }
+
+    private fun extractReadableStrings(
+        bytes: ByteArray,
+        startOffset: Int,
+        endOffset: Int,
+        limit: Int
+    ): List<String> {
+        val safeStart = startOffset.coerceAtLeast(0)
+        val safeEnd = endOffset.coerceAtMost(bytes.size)
+        val found = mutableListOf<String>()
+        val seen = mutableSetOf<String>()
+        val sb = StringBuilder()
+
+        for (i in safeStart until safeEnd) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b in 0x20..0x7E) {
+                sb.append(b.toChar())
+            } else {
+                if (b == 0 && sb.length >= 3) {
+                    val s = sb.toString()
+                    if (s.any { it.isLetter() || it == '_' } && seen.add(s)) {
+                        found.add(s)
+                        if (found.size >= limit) break
+                    }
+                }
+                sb.clear()
+            }
+        }
+        return found
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/engine/gsc/bundler/GscAsmGenerator.kt',
+    category: 'Motor GSC',
+    description: 'Generador de ensamblador intermedio .gscasm compatible con xensik/gsc-tool.',
+    content: `package com.t6gsc.studio.engine.gsc.bundler
+
+import com.t6gsc.studio.data.model.GscFile
+import com.t6gsc.studio.engine.gsc.lexer.GscLexer
+import com.t6gsc.studio.engine.gsc.lexer.GscToken
+import com.t6gsc.studio.engine.gsc.lexer.GscTokenType
+import com.t6gsc.studio.engine.gsc.parser.GscCallKind
+import com.t6gsc.studio.engine.gsc.parser.GscFunctionDecl
+import com.t6gsc.studio.engine.gsc.parser.GscParser
+import com.t6gsc.studio.engine.gsc.validator.T6BuiltinRegistry
+
+data class GscAsmResult(
+    val asmCode: String,
+    val functionCount: Int,
+    val includeCount: Int,
+    val animtreeCount: Int
+)
+
+class GscAsmGenerator(
+    private val lexer: GscLexer = GscLexer(),
+    private val parser: GscParser = GscParser()
+) {
+
+    private data class ParsedAsmModule(
+        val fileName: String,
+        val functions: List<GscFunctionDecl>,
+        val tokens: List<GscToken>
+    )
+
+    fun generate(files: List<GscFile>, outputName: String = "mi_menu.gsc"): GscAsmResult {
+        val selected = files.filter { it.includeInBundle }
+            .sortedByDescending { it.isEntryPoint }
+
+        if (selected.isEmpty()) {
+            return GscAsmResult(
+                asmCode = "; Selecciona al menos un archivo para generar el IR .gscasm\\n",
+                functionCount = 0,
+                includeCount = 0,
+                animtreeCount = 0
+            )
+        }
+
+        val includes = linkedMapOf<String, String>()
+        val animtrees = linkedSetOf<String>()
+        val modules = mutableListOf<ParsedAsmModule>()
+
+        for (file in selected) {
+            val lex = lexer.tokenize(file.content)
+            val parsed = parser.parse(lex.tokens)
+
+            for (inc in parsed.includes) {
+                val normalizedPath = inc.path.replace('/', '\\\\').trim()
+                includes.putIfAbsent(normalizedPath.lowercase(), normalizedPath)
+            }
+            for (anim in parsed.animtrees) {
+                animtrees.add(anim.name)
+            }
+
+            val cleanTokens = lex.tokens.filter {
+                it.type != GscTokenType.COMMENT_LINE &&
+                    it.type != GscTokenType.COMMENT_BLOCK &&
+                    it.type != GscTokenType.COMMENT_DEV &&
+                    it.type != GscTokenType.EOF
+            }
+            modules.add(ParsedAsmModule(file.name, parsed.functions, cleanTokens))
+        }
+
+        val lines = mutableListOf<String>()
+        lines.add("; ================================================================")
+        lines.add("; T6 GSC Studio - Representacion Intermedia (.gscasm)")
+        lines.add("; Compatible con convencion xensik/gsc-tool (-g t6 -s pc)")
+        lines.add("; Script destino: $outputName")
+        lines.add("; ================================================================")
+        lines.add("")
+
+        for (inc in includes.values) {
+            lines.add("%include $inc;")
+        }
+        for (anim in animtrees) {
+            lines.add("%animtree \\"$anim\\";")
+        }
+        if (includes.isNotEmpty() || animtrees.isNotEmpty()) {
+            lines.add("")
+        }
+
+        var totalFunctions = 0
+
+        for (module in modules) {
+            if (module.functions.isEmpty()) continue
+            lines.add("; --- Modulo fuente: \${module.fileName} ---")
+
+            for (fn in module.functions) {
+                totalFunctions++
+                lines.add("sub_\${fn.name}(\${fn.params.joinToString(", ")})")
+                lines.add("{")
+
+                if (fn.params.isEmpty()) {
+                    lines.add("    OP_CheckClearParams")
+                } else {
+                    lines.add("    OP_CreateLocalVariables \${fn.params.joinToString(", ")}")
+                }
+
+                val fnTokens = module.tokens.filter {
+                    it.line >= fn.line && it.line <= fn.endLine && it.type != GscTokenType.NEWLINE
+                }
+
+                var hasExplicitReturn = false
+                for (i in fnTokens.indices) {
+                    val tk = fnTokens[i]
+                    if (tk.type == GscTokenType.ISTRING) {
+                        lines.add("    OP_GetIString \${tk.lexeme}")
+                    } else if (tk.type == GscTokenType.KEYWORD) {
+                        when (tk.lexeme.lowercase()) {
+                            "wait" -> {
+                                val next = fnTokens.getOrNull(i + 1)
+                                lines.add("    OP_GetFloat \${next?.lexeme ?: "0.05"}")
+                                lines.add("    OP_Wait")
+                            }
+                            "waittill" -> lines.add("    OP_Waittill")
+                            "waittillframeend" -> lines.add("    OP_WaittillFrameEnd")
+                            "endon" -> lines.add("    OP_EndOn")
+                            "notify" -> lines.add("    OP_Notify")
+                            "return" -> hasExplicitReturn = true
+                        }
+                    }
+                }
+
+                for (call in fn.calls) {
+                    val isBuiltin = call.name.lowercase() in T6BuiltinRegistry.engineBuiltins
+                    when (call.callKind) {
+                        GscCallKind.POINTER -> lines.add("    OP_GetLocalFunction ::\${call.name}")
+                        GscCallKind.NAMESPACE -> {
+                            val ns = call.namespace.orEmpty()
+                            val op = if (call.isThreaded) "OP_ScriptFarThreadCall" else "OP_ScriptFarFunctionCall"
+                            lines.add("    $op $ns::\${call.name}")
+                        }
+                        GscCallKind.THREAD -> lines.add("    OP_ScriptThreadCall \${call.name}")
+                        GscCallKind.METHOD -> {
+                            val op = if (isBuiltin) "OP_CallBuiltinMethod" else "OP_ScriptMethodCall"
+                            lines.add("    $op \${call.name}")
+                        }
+                        GscCallKind.FUNCTION -> {
+                            val op = if (isBuiltin) "OP_CallBuiltin" else "OP_ScriptFunctionCall"
+                            lines.add("    $op \${call.name}")
+                        }
+                    }
+                }
+
+                lines.add(if (hasExplicitReturn) "    OP_Return" else "    OP_End")
+                lines.add("}")
+                lines.add("")
+            }
+        }
+
+        return GscAsmResult(
+            asmCode = lines.joinToString("\\n").trimEnd() + "\\n",
+            functionCount = totalFunctions,
+            includeCount = includes.size,
+            animtreeCount = animtrees.size
+        )
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/engine/gsc/nativecompiler/T6NativeCompiler.kt',
+    category: 'Motor GSC',
+    description: 'Wrapper seguro Kotlin sobre JNI para compilar, descompilar y desensamblar GSC_OBJ T6 nativo.',
+    content: `package com.t6gsc.studio.engine.gsc.nativecompiler
+
+import com.t6gsc.studio.data.model.T6GameMode
+
+internal object T6NativeCompilerBridge {
+    val loaded: Boolean = try {
+        System.loadLibrary("t6gsc_native")
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    external fun nativeIsCompilerAvailable(): Boolean
+    external fun nativeGetEngineVersion(): String
+    external fun nativeCompileT6(
+        scriptPath: String,
+        sourceCode: String,
+        isClient: Boolean,
+        headerPaths: Array<String>,
+        headerContents: Array<ByteArray>
+    ): ByteArray
+
+    external fun nativeDecompileT6(
+        bytecode: ByteArray,
+        t6Fixup: Boolean,
+        isClient: Boolean
+    ): ByteArray
+
+    external fun nativeDisassembleT6(
+        bytecode: ByteArray,
+        t6Fixup: Boolean,
+        isClient: Boolean
+    ): ByteArray
+}
+
+object T6NativeCompiler {
+
+    fun isAvailable(): Boolean {
+        if (!T6NativeCompilerBridge.loaded) return false
+        return try {
+            T6NativeCompilerBridge.nativeIsCompilerAvailable()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun engineVersion(): String {
+        if (!T6NativeCompilerBridge.loaded) {
+            return "No disponible en JVM (requiere APK Android)"
+        }
+        return try {
+            T6NativeCompilerBridge.nativeGetEngineVersion()
+        } catch (_: Throwable) {
+            "Error al consultar motor nativo"
+        }
+    }
+
+    fun buildT6ScriptPath(gameMode: T6GameMode, rawFileName: String): String {
+        val clean = rawFileName.trim().ifEmpty { "mi_menu.gsc" }.let {
+            if (it.endsWith(".gsc", ignoreCase = true)) it else "$it.gsc"
+        }.replace('\\\\', '/')
+        return if ('/' in clean) {
+            clean
+        } else {
+            "\${gameMode.plutoniumSubfolder}/$clean"
+        }
+    }
+
+    fun compileToT6Bytecode(
+        scriptPath: String,
+        sourceCode: String,
+        gameMode: T6GameMode,
+        isClient: Boolean = false,
+        projectFiles: Map<String, ByteArray> = emptyMap()
+    ): Result<ByteArray> {
+        if (!T6NativeCompilerBridge.loaded || !isAvailable()) {
+            return Result.failure(
+                IllegalStateException(
+                    "El compilador nativo xensik/gsc-tool no está disponible en esta compilación (\${engineVersion()})."
+                )
+            )
+        }
+
+        val normalizedPath = buildT6ScriptPath(gameMode, scriptPath)
+        val headerPaths = projectFiles.keys.toTypedArray()
+        val headerContents = projectFiles.values.toTypedArray()
+
+        return runCatching {
+            val rawResult = T6NativeCompilerBridge.nativeCompileT6(
+                scriptPath = normalizedPath,
+                sourceCode = sourceCode,
+                isClient = isClient,
+                headerPaths = headerPaths,
+                headerContents = headerContents
+            )
+            decodeStatusPayload(rawResult)
+        }
+    }
+
+    fun decompileT6Bytecode(
+        bytecode: ByteArray,
+        t6Fixup: Boolean = true,
+        isClient: Boolean = false
+    ): Result<String> {
+        if (!T6NativeCompilerBridge.loaded || !isAvailable()) {
+            return Result.failure(
+                IllegalStateException(
+                    "El descompilador nativo xensik/gsc-tool no está disponible (\${engineVersion()})."
+                )
+            )
+        }
+
+        return runCatching {
+            val rawResult = T6NativeCompilerBridge.nativeDecompileT6(
+                bytecode = bytecode,
+                t6Fixup = t6Fixup,
+                isClient = isClient
+            )
+            decodeStatusPayload(rawResult).toString(Charsets.UTF_8)
+        }
+    }
+
+    fun disassembleT6Bytecode(
+        bytecode: ByteArray,
+        t6Fixup: Boolean = true,
+        isClient: Boolean = false
+    ): Result<String> {
+        if (!T6NativeCompilerBridge.loaded || !isAvailable()) {
+            return Result.failure(
+                IllegalStateException(
+                    "El desensamblador nativo xensik/gsc-tool no está disponible (\${engineVersion()})."
+                )
+            )
+        }
+
+        return runCatching {
+            val rawResult = T6NativeCompilerBridge.nativeDisassembleT6(
+                bytecode = bytecode,
+                t6Fixup = t6Fixup,
+                isClient = isClient
+            )
+            decodeStatusPayload(rawResult).toString(Charsets.UTF_8)
+        }
+    }
+
+    private fun decodeStatusPayload(raw: ByteArray): ByteArray {
+        if (raw.isEmpty()) {
+            error("Respuesta vacía del compilador nativo.")
+        }
+        val statusOk = raw[0].toInt() == 1
+        val payload = raw.copyOfRange(1, raw.size)
+        if (!statusOk) {
+            val errMsg = payload.toString(Charsets.UTF_8).ifBlank { "Error desconocido en xensik/gsc-tool." }
+            error(errMsg)
+        }
+        return payload
     }
 }
 `,

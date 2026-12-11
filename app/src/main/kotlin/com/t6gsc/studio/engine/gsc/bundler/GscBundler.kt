@@ -133,6 +133,9 @@ class GscBundler(private val lexer: GscLexer = GscLexer()) {
             nextType == GscTokenType.NUMBER
 
         if (prevIsWord && nextIsWord) return true
+        if (prevType == GscTokenType.KEYWORD && (nextType == GscTokenType.STRING || nextType == GscTokenType.ISTRING)) {
+            return true
+        }
 
         if (prevType == GscTokenType.OPERATOR && nextType == GscTokenType.OPERATOR) {
             if ((prevLexeme == "+" && nextLexeme == "+") ||

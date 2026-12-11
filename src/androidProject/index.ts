@@ -68,6 +68,8 @@ import android.content.Intent
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.engine.gsc.binary.T6GscObjInspector
+import com.t6gsc.studio.engine.gsc.nativecompiler.T6NativeCompiler
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -88,26 +90,36 @@ object SafExporter {
         return runCatching {
             val doc = DocumentFile.fromSingleUri(context, fileUri)
             val rawName = doc?.name ?: "importado.gsc"
-            val fileName = if (rawName.endsWith(".gsc", ignoreCase = true)) rawName else "$rawName.gsc"
+            val fileName = if (
+                rawName.endsWith(".gsc", ignoreCase = true) ||
+                rawName.endsWith(".gsh", ignoreCase = true)
+            ) {
+                rawName
+            } else {
+                "$rawName.gsc"
+            }
 
             val bytes = context.contentResolver.openInputStream(fileUri)?.use { input ->
                 input.readBytes()
             } ?: error("No se pudo leer el archivo seleccionado.")
 
-            val isT6Compiled = bytes.size >= 4 &&
-                bytes[0] == 0x80.toByte() &&
-                bytes[1] == 0x47.toByte() &&
-                bytes[2] == 0x53.toByte() &&
-                bytes[3] == 0x43.toByte()
-            val isGscBin = bytes.size >= 4 &&
-                bytes[0] == 0x47.toByte() &&
-                bytes[1] == 0x53.toByte() &&
-                bytes[2] == 0x43.toByte() &&
-                bytes[3] == 0x00.toByte()
-            val hasNullBytes = bytes.take(512).any { it == 0.toByte() }
-
-            if (isT6Compiled || isGscBin || hasNullBytes) {
-                error("'$fileName' es bytecode GSC ya compilado. Descompílalo antes con: gsc-tool -m decomp -g t6 -s pc $fileName")
+            val inspection = T6GscObjInspector.inspect(bytes, fileName)
+            if (inspection.isCompiledBinary) {
+                if (T6NativeCompiler.isAvailable()) {
+                    val decompiled = T6NativeCompiler.decompileT6Bytecode(
+                        bytecode = bytes,
+                        t6Fixup = true,
+                        isClient = fileName.contains(".csc", ignoreCase = true)
+                    ).getOrElse { err ->
+                        error(
+                            "El archivo es bytecode compilado (\${inspection.kind.label}) y falló el descompilador nativo: \${err.localizedMessage ?: "error desconocido"}\\n\${inspection.summaryText}"
+                        )
+                    }
+                    val headerComment = "// Descompilado con xensik/gsc-tool desde \${inspection.kind.label}" +
+                        (inspection.scriptName?.let { " ($it)" } ?: "") + "\\n"
+                    return@runCatching fileName to (headerComment + decompiled)
+                }
+                error(inspection.summaryText)
             }
 
             fileName to bytes.toString(Charsets.UTF_8)
@@ -120,6 +132,20 @@ object SafExporter {
         rawFileName: String,
         content: String
     ): Result<String> {
+        return exportBinaryFile(
+            context = context,
+            treeUri = treeUri,
+            rawFileName = rawFileName,
+            bytes = content.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    fun exportBinaryFile(
+        context: Context,
+        treeUri: Uri,
+        rawFileName: String,
+        bytes: ByteArray
+    ): Result<String> {
         return runCatching {
             val folder = DocumentFile.fromTreeUri(context, treeUri)
                 ?: error("No se pudo acceder a la carpeta seleccionada.")
@@ -131,12 +157,38 @@ object SafExporter {
             val targetFile = folder.createFile("application/octet-stream", fileName)
                 ?: error("No se pudo crear el archivo '$fileName' en la carpeta elegida.")
 
-            context.contentResolver.openOutputStream(targetFile.uri, "wt")?.use { stream ->
-                stream.write(content.toByteArray(Charsets.UTF_8))
+            context.contentResolver.openOutputStream(targetFile.uri, "w")?.use { stream ->
+                stream.write(bytes)
                 stream.flush()
             } ?: error("No se pudo abrir el flujo de escritura.")
 
             "\${folder.name ?: "Carpeta"}/$fileName"
+        }
+    }
+
+    fun exportGscAsmFile(
+        context: Context,
+        treeUri: Uri,
+        rawFileName: String,
+        asmContent: String
+    ): Result<String> {
+        return runCatching {
+            val folder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+
+            val gscName = normalizeGscName(rawFileName)
+            val asmName = gscName.removeSuffix(".gsc").removeSuffix(".GSC") + ".gscasm"
+            folder.findFile(asmName)?.delete()
+
+            val targetFile = folder.createFile("text/plain", asmName)
+                ?: error("No se pudo crear el archivo '$asmName' en la carpeta elegida.")
+
+            context.contentResolver.openOutputStream(targetFile.uri, "wt")?.use { stream ->
+                stream.write(asmContent.toByteArray(Charsets.UTF_8))
+                stream.flush()
+            } ?: error("No se pudo abrir el flujo de escritura.")
+
+            "\${folder.name ?: "Carpeta"}/$asmName"
         }
     }
 
@@ -146,6 +198,22 @@ object SafExporter {
         gameMode: T6GameMode,
         rawFileName: String,
         content: String
+    ): Result<String> {
+        return exportBinaryGameModStructure(
+            context = context,
+            treeUri = treeUri,
+            gameMode = gameMode,
+            rawFileName = rawFileName,
+            bytes = content.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    fun exportBinaryGameModStructure(
+        context: Context,
+        treeUri: Uri,
+        gameMode: T6GameMode,
+        rawFileName: String,
+        bytes: ByteArray
     ): Result<String> {
         return runCatching {
             val rootFolder = DocumentFile.fromTreeUri(context, treeUri)
@@ -166,8 +234,8 @@ object SafExporter {
             val targetFile = modeDir.createFile("application/octet-stream", fileName)
                 ?: error("No se pudo crear '$fileName' dentro de scripts/$modeDirName.")
 
-            context.contentResolver.openOutputStream(targetFile.uri, "wt")?.use { stream ->
-                stream.write(content.toByteArray(Charsets.UTF_8))
+            context.contentResolver.openOutputStream(targetFile.uri, "w")?.use { stream ->
+                stream.write(bytes)
                 stream.flush()
             } ?: error("No se pudo abrir el flujo de escritura.")
 
@@ -181,7 +249,9 @@ object SafExporter {
         projectName: String,
         gameMode: T6GameMode,
         rawFileName: String,
-        content: String
+        content: String,
+        asmContent: String = "",
+        compiledBytecode: ByteArray? = null
     ): Result<String> {
         return runCatching {
             val folder = DocumentFile.fromTreeUri(context, treeUri)
@@ -192,12 +262,13 @@ object SafExporter {
             val zipName = "\${baseName}_T6_Mod.zip"
             val subfolder = gameMode.plutoniumSubfolder
             val scriptPath = "$subfolder/$fileName"
+            val isCompiled = compiledBytecode != null && compiledBytecode.isNotEmpty()
 
             val modJson = """
                 {
                   "name": "\${projectName.ifBlank { baseName }.replace("\\"", "'")}",
                   "author": "T6 GSC Studio",
-                  "description": "Mod Menu T6 (\${gameMode.label}) para partidas privadas.",
+                  "description": "Mod Menu T6 (\${gameMode.label}\${if (isCompiled) " - GSC_OBJ compilado nativo" else ""}) para partidas privadas.",
                   "version": "1.0"
                 }
             """.trimIndent()
@@ -207,14 +278,23 @@ object SafExporter {
                 gsc-tool -m comp -g t6 -s pc "$scriptPath"
             """.trimIndent() + "\\n"
 
-            val readme = """
-                MOD PACK T6 - $baseName
-                Script: $scriptPath
-                1) Plutonium T6 (PC): copia '$subfolder' en storage/t6/ o mods/$baseName/.
-                2) T6Requiem 2.4.1 (Android): compila primero en Termux con:
-                   gsc-tool -m comp -g t6 -s pc "$scriptPath"
-                   y copia el .gsc compilado a t6r/data/$subfolder/$fileName (sin usar fast_restart).
-            """.trimIndent() + "\\n"
+            val readme = if (isCompiled) {
+                """
+                    MOD PACK T6 COMPILADO - $baseName
+                    Binario GSC_OBJ nativo incluido en: $scriptPath (\${compiledBytecode!!.size} bytes)
+                    Codigo fuente de respaldo: source/$fileName
+
+                    1) T6Requiem 2.4.1 (Android): copia '$scriptPath' directamente a t6r/data/$scriptPath (sin usar fast_restart).
+                    2) Plutonium T6 (PC): copia '$subfolder' en storage/t6/ o mods/$baseName/.
+                """.trimIndent() + "\\n"
+            } else {
+                """
+                    MOD PACK T6 - $baseName
+                    Script fuente: $scriptPath
+                    1) Plutonium T6 (PC): copia '$subfolder' en storage/t6/ o mods/$baseName/.
+                    2) T6Requiem 2.4.1 (Android): compila a bytecode GSC_OBJ con xensik/gsc-tool (-m comp -g t6 -s pc "$scriptPath") y copialo a t6r/data/$scriptPath.
+                """.trimIndent() + "\\n"
+            }
 
             folder.findFile(zipName)?.delete()
             val targetZip = folder.createFile("application/zip", zipName)
@@ -222,7 +302,15 @@ object SafExporter {
 
             context.contentResolver.openOutputStream(targetZip.uri, "w")?.use { out ->
                 ZipOutputStream(out).use { zos ->
-                    writeZipEntry(zos, scriptPath, content)
+                    if (isCompiled) {
+                        writeZipBinaryEntry(zos, scriptPath, compiledBytecode!!)
+                        writeZipEntry(zos, "source/$fileName", content)
+                    } else {
+                        writeZipEntry(zos, scriptPath, content)
+                    }
+                    if (asmContent.isNotBlank()) {
+                        writeZipEntry(zos, "ir/$baseName.gscasm", asmContent)
+                    }
                     writeZipEntry(zos, "mod.json", modJson)
                     writeZipEntry(zos, "compilar_t6r.sh", compileSh)
                     writeZipEntry(zos, "LEEME_INSTALACION.txt", readme)
@@ -234,8 +322,12 @@ object SafExporter {
     }
 
     private fun writeZipEntry(zos: ZipOutputStream, path: String, content: String) {
+        writeZipBinaryEntry(zos, path, content.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun writeZipBinaryEntry(zos: ZipOutputStream, path: String, bytes: ByteArray) {
         zos.putNextEntry(ZipEntry(path))
-        zos.write(content.toByteArray(Charsets.UTF_8))
+        zos.write(bytes)
         zos.closeEntry()
     }
 
@@ -574,6 +666,7 @@ class GscSyntaxVisualTransformation(
                 GscTokenType.DIRECTIVE -> SpanStyle(color = T6Colors.SynDirective, fontWeight = FontWeight.Bold)
                 GscTokenType.KEYWORD -> SpanStyle(color = T6Colors.SynKeyword, fontWeight = FontWeight.SemiBold)
                 GscTokenType.STRING -> SpanStyle(color = T6Colors.SynString)
+                GscTokenType.ISTRING -> SpanStyle(color = T6Colors.SuccessGreen)
                 GscTokenType.NUMBER -> SpanStyle(color = T6Colors.SynNumber)
                 GscTokenType.COMMENT_LINE,
                 GscTokenType.COMMENT_BLOCK,
@@ -617,8 +710,11 @@ import com.t6gsc.studio.data.model.T6ClientTarget
 import com.t6gsc.studio.data.model.T6GameMode
 import com.t6gsc.studio.engine.gsc.autocomplete.AutocompleteSuggestion
 import com.t6gsc.studio.engine.gsc.autocomplete.GscAutocompleteEngine
+import com.t6gsc.studio.engine.gsc.bundler.GscAsmGenerator
+import com.t6gsc.studio.engine.gsc.bundler.GscAsmResult
 import com.t6gsc.studio.engine.gsc.bundler.GscBundleResult
 import com.t6gsc.studio.engine.gsc.bundler.GscBundler
+import com.t6gsc.studio.engine.gsc.nativecompiler.T6NativeCompiler
 import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplate
 import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplates
 import com.t6gsc.studio.engine.gsc.templates.T6OptionGenerator
@@ -651,9 +747,13 @@ data class StudioUiState(
     val clientTarget: T6ClientTarget = T6ClientTarget.T6_REQUIEM,
     val bundleOutputName: String = "mi_menu.gsc",
     val bundleResult: GscBundleResult = GscBundleResult("", emptyList(), 0, 0, 0),
+    val asmResult: GscAsmResult = GscAsmResult("", 0, 0, 0),
     val exportFolderUri: Uri? = null,
     val exportFolderName: String? = null,
     val scrollToLineTrigger: Int? = null,
+    val nativeCompilerAvailable: Boolean = T6NativeCompiler.isAvailable(),
+    val nativeEngineVersion: String = T6NativeCompiler.engineVersion(),
+    val lastCompiledBytes: Int? = null,
     val statusMessage: String? = null
 ) {
     val activeFile: GscFile?
@@ -674,6 +774,7 @@ class StudioViewModel : ViewModel() {
     private val validator = GscValidator()
     private val autocomplete = GscAutocompleteEngine()
     private val bundler = GscBundler()
+    private val asmGenerator = GscAsmGenerator()
 
     private val _uiState = MutableStateFlow(createInitialState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -688,6 +789,7 @@ class StudioViewModel : ViewModel() {
             defaultProject.files.filter { it.id != firstFile.id }.map { it.content }
         )
         val bundle = bundler.bundle(defaultProject.files, minify = false)
+        val asm = asmGenerator.generate(defaultProject.files, "mi_menu.gsc")
 
         return StudioUiState(
             project = defaultProject,
@@ -695,18 +797,24 @@ class StudioViewModel : ViewModel() {
             editorValue = TextFieldValue(firstFile.content),
             reportsByFile = reports,
             suggestions = initialSuggestions,
-            bundleResult = bundle
+            bundleResult = bundle,
+            asmResult = asm,
+            nativeCompilerAvailable = T6NativeCompiler.isAvailable(),
+            nativeEngineVersion = T6NativeCompiler.engineVersion()
         )
     }
 
     fun selectTab(tab: StudioTab) {
         _uiState.update { state ->
-            val refreshedBundle = if (tab == StudioTab.BUNDLER) {
-                bundler.bundle(state.project.files, state.bundleMinify)
+            if (tab == StudioTab.BUNDLER) {
+                state.copy(
+                    selectedTab = tab,
+                    bundleResult = bundler.bundle(state.project.files, state.bundleMinify),
+                    asmResult = asmGenerator.generate(state.project.files, state.bundleOutputName)
+                )
             } else {
-                state.bundleResult
+                state.copy(selectedTab = tab)
             }
-            state.copy(selectedTab = tab, bundleResult = refreshedBundle)
         }
     }
 
@@ -727,7 +835,7 @@ class StudioViewModel : ViewModel() {
     fun addNewFile(rawName: String) {
         val cleanName = rawName.trim().let {
             if (it.isEmpty()) "nuevo_script.gsc"
-            else if (it.endsWith(".gsc", ignoreCase = true)) it
+            else if (it.endsWith(".gsc", ignoreCase = true) || it.endsWith(".gsh", ignoreCase = true)) it
             else "$it.gsc"
         }
 
@@ -910,7 +1018,8 @@ class StudioViewModel : ViewModel() {
             val updatedProject = state.project.copy(files = updatedFiles)
             state.copy(
                 project = updatedProject,
-                bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify)
+                bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify),
+                asmResult = asmGenerator.generate(updatedProject.files, state.bundleOutputName)
             )
         }
     }
@@ -925,7 +1034,12 @@ class StudioViewModel : ViewModel() {
     }
 
     fun setBundleOutputName(name: String) {
-        _uiState.update { it.copy(bundleOutputName = name) }
+        _uiState.update { state ->
+            state.copy(
+                bundleOutputName = name,
+                asmResult = asmGenerator.generate(state.project.files, name)
+            )
+        }
     }
 
     fun setGameMode(mode: T6GameMode) {
@@ -1023,6 +1137,111 @@ class StudioViewModel : ViewModel() {
         }
     }
 
+    fun compileAndExportT6Bytecode(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta de destino.") }
+            return
+        }
+
+        val bundle = bundler.bundle(state.project.files, state.bundleMinify)
+        if (bundle.outputCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para compilar.") }
+            return
+        }
+
+        val compiled = T6NativeCompiler.compileToT6Bytecode(
+            scriptPath = state.bundleOutputName,
+            sourceCode = bundle.outputCode,
+            gameMode = state.project.gameMode,
+            isClient = state.bundleOutputName.contains(".csc", ignoreCase = true),
+            projectFiles = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+        ).getOrElse { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error compilador T6: \${err.localizedMessage ?: "desconocido"}")
+            }
+            return
+        }
+
+        SafExporter.exportBinaryFile(
+            context = context,
+            treeUri = uri,
+            rawFileName = state.bundleOutputName,
+            bytes = compiled
+        ).onSuccess { exportedPath ->
+            val msg = if (T6BuiltinRegistry.isProtectedBaseScript(state.bundleOutputName)) {
+                "Compilado GSC_OBJ (\${compiled.size} B) en $exportedPath (Aviso: renombra para no sobrescribir base)."
+            } else {
+                "Compilado T6 nativo OK (\${compiled.size} B): $exportedPath"
+            }
+            _uiState.update {
+                it.copy(
+                    bundleResult = bundle,
+                    lastCompiledBytes = compiled.size,
+                    statusMessage = msg
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al guardar .gsc compilado: \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun compileAndExportToGameStructure(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona la carpeta 't6r/data' o carpeta de mods.") }
+            return
+        }
+
+        val bundle = bundler.bundle(state.project.files, state.bundleMinify)
+        if (bundle.outputCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para compilar.") }
+            return
+        }
+
+        val compiled = T6NativeCompiler.compileToT6Bytecode(
+            scriptPath = state.bundleOutputName,
+            sourceCode = bundle.outputCode,
+            gameMode = state.project.gameMode,
+            isClient = state.bundleOutputName.contains(".csc", ignoreCase = true),
+            projectFiles = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+        ).getOrElse { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error compilador T6: \${err.localizedMessage ?: "desconocido"}")
+            }
+            return
+        }
+
+        SafExporter.exportBinaryGameModStructure(
+            context = context,
+            treeUri = uri,
+            gameMode = state.project.gameMode,
+            rawFileName = state.bundleOutputName,
+            bytes = compiled
+        ).onSuccess { exportedPath ->
+            val msg = if (T6BuiltinRegistry.isProtectedBaseScript(state.bundleOutputName)) {
+                "Binario guardado en $exportedPath (Aviso: renombra para evitar opcode 83)."
+            } else {
+                "Binario T6 compilado (\${compiled.size} B) en $exportedPath"
+            }
+            _uiState.update {
+                it.copy(
+                    bundleResult = bundle,
+                    lastCompiledBytes = compiled.size,
+                    statusMessage = msg
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al guardar binario en estructura del juego: \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
     fun exportModZip(context: Context) {
         val state = _uiState.value
         val uri = state.exportFolderUri
@@ -1037,23 +1256,93 @@ class StudioViewModel : ViewModel() {
             return
         }
 
+        val compiledBytecode = if (T6NativeCompiler.isAvailable()) {
+            T6NativeCompiler.compileToT6Bytecode(
+                scriptPath = state.bundleOutputName,
+                sourceCode = bundle.outputCode,
+                gameMode = state.project.gameMode,
+                isClient = state.bundleOutputName.contains(".csc", ignoreCase = true),
+                projectFiles = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+            ).getOrElse { err ->
+                _uiState.update {
+                    it.copy(statusMessage = "Error al compilar para ZIP: \${err.localizedMessage ?: "desconocido"}")
+                }
+                return
+            }
+        } else {
+            null
+        }
+
+        val asm = asmGenerator.generate(state.project.files, state.bundleOutputName)
         SafExporter.exportModZip(
             context = context,
             treeUri = uri,
             projectName = state.project.name,
             gameMode = state.project.gameMode,
             rawFileName = state.bundleOutputName,
-            content = bundle.outputCode
+            content = bundle.outputCode,
+            asmContent = asm.asmCode,
+            compiledBytecode = compiledBytecode
         ).onSuccess { zipPath ->
+            val compiledNote = compiledBytecode?.let { " (incluye GSC_OBJ \${it.size} B)" } ?: ""
             _uiState.update {
                 it.copy(
                     bundleResult = bundle,
-                    statusMessage = "Paquete Mod T6 (.zip) exportado: $zipPath"
+                    asmResult = asm,
+                    lastCompiledBytes = compiledBytecode?.size ?: it.lastCompiledBytes,
+                    statusMessage = "Paquete Mod T6 (.zip)$compiledNote exportado: $zipPath"
                 )
             }
         }.onFailure { err ->
             _uiState.update {
                 it.copy(statusMessage = "Error al crear ZIP: \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    private fun buildVirtualProjectHeaders(
+        files: List<GscFile>,
+        gameMode: T6GameMode
+    ): Map<String, ByteArray> {
+        val map = linkedMapOf<String, ByteArray>()
+        for (file in files) {
+            val cleanName = file.name.replace('\\\\', '/')
+            val bytes = file.content.toByteArray(Charsets.UTF_8)
+            map[cleanName] = bytes
+            map["\${gameMode.plutoniumSubfolder}/$cleanName"] = bytes
+        }
+        return map
+    }
+
+    fun exportGscAsm(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta de destino.") }
+            return
+        }
+
+        val asm = asmGenerator.generate(state.project.files, state.bundleOutputName)
+        if (asm.functionCount == 0 && asm.asmCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para generar .gscasm.") }
+            return
+        }
+
+        SafExporter.exportGscAsmFile(
+            context = context,
+            treeUri = uri,
+            rawFileName = state.bundleOutputName,
+            asmContent = asm.asmCode
+        ).onSuccess { asmPath ->
+            _uiState.update {
+                it.copy(
+                    asmResult = asm,
+                    statusMessage = "IR .gscasm exportado: $asmPath"
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al exportar .gscasm: \${err.localizedMessage ?: "desconocido"}")
             }
         }
     }
@@ -1064,6 +1353,8 @@ class StudioViewModel : ViewModel() {
         val firstFile = freshFiles.first()
         val reports = validateAllFiles(newProject)
         val bundle = bundler.bundle(freshFiles, _uiState.value.bundleMinify)
+        val nextOutName = if (template.id == "t6_requiem_safe_example") "t6r_ejemplo_menu.gsc" else _uiState.value.bundleOutputName
+        val asm = asmGenerator.generate(freshFiles, nextOutName)
 
         _uiState.update {
             it.copy(
@@ -1073,8 +1364,9 @@ class StudioViewModel : ViewModel() {
                 editorValue = TextFieldValue(firstFile.content),
                 reportsByFile = reports,
                 bundleResult = bundle,
+                asmResult = asm,
                 clientTarget = if (template.id == "t6_requiem_safe_example") T6ClientTarget.T6_REQUIEM else it.clientTarget,
-                bundleOutputName = if (template.id == "t6_requiem_safe_example") "t6r_ejemplo_menu.gsc" else it.bundleOutputName,
+                bundleOutputName = nextOutName,
                 statusMessage = "Plantilla '\${template.title}' cargada en el editor."
             )
         }
@@ -1837,6 +2129,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
@@ -1854,6 +2149,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -1878,6 +2177,7 @@ fun BundlerExportScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scrollState = rememberScrollState()
+    var previewAsm by remember { mutableStateOf(false) }
     val cleanFileName = state.bundleOutputName.trim().ifEmpty { "mi_menu.gsc" }.let {
         if (it.endsWith(".gsc", ignoreCase = true)) it else "$it.gsc"
     }
@@ -1901,11 +2201,51 @@ fun BundlerExportScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Empaquetador y Exportación T6",
+            text = "Empaquetador y Compilador T6",
             color = T6Colors.TextPrimary,
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
+
+        val engineTint = if (state.nativeCompilerAvailable) T6Colors.SuccessGreen else T6Colors.WarningAmber
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(engineTint.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                .border(1.dp, engineTint.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                .padding(10.dp)
+        ) {
+            Icon(
+                imageVector = if (state.nativeCompilerAvailable) Icons.Default.CheckCircle else Icons.Default.Warning,
+                contentDescription = null,
+                tint = engineTint,
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (state.nativeCompilerAvailable) {
+                        "Compilador Nativo Activo: \${state.nativeEngineVersion}"
+                    } else {
+                        "Motor Nativo no embebido (\${state.nativeEngineVersion})"
+                    },
+                    color = T6Colors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = if (state.nativeCompilerAvailable) {
+                        "Genera bytecode binario GSC_OBJ listo para T6Requiem/Plutonium y descompila .gsc compilados al importarlos." +
+                            (state.lastCompiledBytes?.let { " • Último binario: $it B" } ?: "")
+                    } else {
+                        "Compila el APK mediante GitHub Actions para incluir libt6gsc_native.so (xensik/gsc-tool NDK) o exporta fuente + IR."
+                    },
+                    color = T6Colors.TextMuted,
+                    fontSize = 11.sp
+                )
+            }
+        }
 
         Text(text = "Cliente destino:", color = T6Colors.TextMuted, fontSize = 12.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2023,7 +2363,7 @@ fun BundlerExportScreen(
                 }
 
                 Text(
-                    text = "Tamaño: \${state.bundleResult.originalCharCount} -> \${state.bundleResult.finalCharCount} bytes • \${state.bundleResult.uniqueIncludesCount} #includes únicos",
+                    text = "Tamaño: \${state.bundleResult.originalCharCount} -> \${state.bundleResult.finalCharCount} B • \${state.bundleResult.uniqueIncludesCount} #includes • \${state.asmResult.functionCount} subrutinas IR",
                     color = T6Colors.AccentCyan,
                     fontSize = 11.sp
                 )
@@ -2055,24 +2395,24 @@ fun BundlerExportScreen(
                     }
 
                     Button(
-                        onClick = { viewModel.exportBundledGsc(context) },
-                        colors = ButtonDefaults.buttonColors(containerColor = T6Colors.PrimaryOrange),
+                        onClick = { viewModel.compileAndExportT6Bytecode(context) },
+                        colors = ButtonDefaults.buttonColors(containerColor = T6Colors.SuccessGreen),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Exportar .gsc")
+                        Text("Compilar .gsc (T6)", fontSize = 12.sp)
                     }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
-                        onClick = { viewModel.exportToGameStructure(context) },
+                        onClick = { viewModel.compileAndExportToGameStructure(context) },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Build, contentDescription = null, tint = T6Colors.SuccessGreen, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("En \${state.project.gameMode.plutoniumSubfolder}", fontSize = 11.sp)
+                        Text("Binario en \${state.project.gameMode.plutoniumSubfolder}", fontSize = 10.sp)
                     }
 
                     Button(
@@ -2084,6 +2424,36 @@ fun BundlerExportScreen(
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Mod T6 (.zip)", fontSize = 11.sp)
                     }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { viewModel.exportBundledGsc(context) },
+                        colors = ButtonDefaults.buttonColors(containerColor = T6Colors.PrimaryOrange),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Fuente .gsc", fontSize = 11.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = { viewModel.exportToGameStructure(context) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Fuente \${state.project.gameMode.plutoniumSubfolder}", fontSize = 10.sp)
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = { viewModel.exportGscAsm(context) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Code, contentDescription = null, tint = T6Colors.SuccessGreen, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Exportar IR .gscasm (gsc-tool)", fontSize = 12.sp)
                 }
 
                 Text(
@@ -2102,27 +2472,33 @@ fun BundlerExportScreen(
                             .padding(10.dp)
                     ) {
                         Text(
-                            text = "T6Requiem 2.4.1 (evitar opcode 83): compila el .gsc en Termux antes de copiarlo y evita fast_restart.",
-                            color = T6Colors.WarningAmber,
+                            text = if (state.nativeCompilerAvailable) {
+                                "T6Requiem 2.4.1 (compilador interno listo): usa 'Compilar .gsc (T6)' o 'Binario en \${state.project.gameMode.plutoniumSubfolder}' directamente sobre t6r/data y evita fast_restart."
+                            } else {
+                                "T6Requiem 2.4.1 (evitar opcode 83): compila el .gsc en Termux o usa un APK compilado con NDK en GitHub Actions:"
+                            },
+                            color = if (state.nativeCompilerAvailable) T6Colors.SuccessGreen else T6Colors.WarningAmber,
                             fontSize = 11.sp
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = termuxCmd,
-                                color = T6Colors.AccentCyan,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(
-                                onClick = { clipboard.setText(AnnotatedString(termuxCmd)) },
-                                modifier = Modifier.size(28.dp)
+                        if (!state.nativeCompilerAvailable) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Copiar comando", tint = T6Colors.TextPrimary, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = termuxCmd,
+                                    color = T6Colors.AccentCyan,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { clipboard.setText(AnnotatedString(termuxCmd)) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = "Copiar comando", tint = T6Colors.TextPrimary, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
                     }
@@ -2130,11 +2506,33 @@ fun BundlerExportScreen(
             }
         }
 
-        Text(
-            text = "Vista previa del .gsc empaquetado:",
-            color = T6Colors.TextMuted,
-            fontSize = 12.sp
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !previewAsm,
+                    onClick = { previewAsm = false },
+                    label = { Text(".gsc", fontSize = 11.sp) }
+                )
+                FilterChip(
+                    selected = previewAsm,
+                    onClick = { previewAsm = true },
+                    label = { Text(".gscasm (IR)", fontSize = 11.sp) }
+                )
+            }
+            IconButton(
+                onClick = {
+                    val txt = if (previewAsm) state.asmResult.asmCode else state.bundleResult.outputCode
+                    clipboard.setText(AnnotatedString(txt))
+                },
+                modifier = Modifier.size(30.dp)
+            ) {
+                Icon(Icons.Default.ContentCopy, contentDescription = "Copiar vista previa", tint = T6Colors.TextPrimary, modifier = Modifier.size(16.dp))
+            }
+        }
 
         Surface(
             shape = RoundedCornerShape(8.dp),
@@ -2146,8 +2544,13 @@ fun BundlerExportScreen(
         ) {
             val previewVScroll = rememberScrollState()
             val previewHScroll = rememberScrollState()
+            val previewText = if (previewAsm) {
+                state.asmResult.asmCode
+            } else {
+                state.bundleResult.outputCode.ifBlank { "// Sin contenido para mostrar" }
+            }
             Text(
-                text = state.bundleResult.outputCode.ifBlank { "// Sin contenido para mostrar" },
+                text = previewText,
                 color = T6Colors.TextPrimary,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
@@ -2462,37 +2865,52 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
     content: `package com.t6gsc.studio
 
 import com.t6gsc.studio.data.model.GscFile
+import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.engine.gsc.binary.T6BinaryKind
+import com.t6gsc.studio.engine.gsc.binary.T6GscObjInspector
+import com.t6gsc.studio.engine.gsc.bundler.GscAsmGenerator
 import com.t6gsc.studio.engine.gsc.bundler.GscBundler
 import com.t6gsc.studio.engine.gsc.lexer.GscLexer
 import com.t6gsc.studio.engine.gsc.lexer.GscTokenType
+import com.t6gsc.studio.engine.gsc.nativecompiler.T6NativeCompiler
 import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplates
 import com.t6gsc.studio.engine.gsc.validator.GscValidator
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class GscEngineTest {
 
     private val lexer = GscLexer()
     private val validator = GscValidator()
     private val bundler = GscBundler()
+    private val asmGenerator = GscAsmGenerator()
 
     @Test
-    fun \`lexer reconoce directivas, comentarios dev y cadenas sin cerrar\`() {
+    fun \`lexer reconoce directivas, istring, operadores bitwise y comentarios dev\`() {
         val code = """
             #include maps\\mp\\_utility;
             /# bloque dev #/
             init()
             {
+                flags = 1 << 2;
+                flags <<= 1;
+                self iPrintLn(&"MP_MATCH_STARTING");
                 self iPrintLn("sin cerrar);
             }
         """.trimIndent()
 
         val result = lexer.tokenize(code)
         assertTrue(result.tokens.any { it.type == GscTokenType.DIRECTIVE && it.lexeme == "#include" })
+        assertTrue(result.tokens.any { it.type == GscTokenType.ISTRING && it.lexeme == "&\\"MP_MATCH_STARTING\\"" })
+        assertTrue(result.tokens.any { it.type == GscTokenType.OPERATOR && it.lexeme == "<<" })
+        assertTrue(result.tokens.any { it.type == GscTokenType.OPERATOR && it.lexeme == "<<=" })
         assertTrue(result.tokens.any { it.type == GscTokenType.COMMENT_DEV })
         assertEquals(1, result.errors.size)
-        assertEquals(5, result.errors.first().line)
+        assertEquals(8, result.errors.first().line)
     }
 
     @Test
@@ -2508,6 +2926,28 @@ class GscEngineTest {
         val codes = report.issues.map { it.code }
         assertTrue("Debe detectar ';' faltante", "MISSING_SEMICOLON" in codes)
         assertTrue("Debe detectar '{' sin cerrar", "UNCLOSED_DELIMITER" in codes)
+    }
+
+    @Test
+    fun \`validador acepta switch case y default sin falsos errores de punto y coma\`() {
+        val code = """
+            init()
+            {
+                x = 1;
+                switch(x)
+                {
+                    case 0:
+                        self iPrintLn(&"MENU_ZERO");
+                        break;
+                    default:
+                        self iPrintLn("otro");
+                        break;
+                }
+            }
+        """.trimIndent()
+
+        val report = validator.validate("switch_ok.gsc", code)
+        assertEquals("No debe reportar errores en switch/case: \${report.issues}", 0, report.errorCount)
     }
 
     @Test
@@ -2591,6 +3031,80 @@ class GscEngineTest {
         assertTrue("MISSING_INCLUDE" in codes)
         assertTrue("MISSING_SEMICOLON" in codes)
         assertTrue("T6_CHAINED_OR_RISK" in codes)
+    }
+
+    @Test
+    fun \`inspector GSC_OBJ T6 lee cabecera v6 y nombre de script\`() {
+        val bytes = ByteArray(128)
+        val magic = byteArrayOf(0x80.toByte(), 0x47, 0x53, 0x43, 0x0D, 0x0A, 0x00, 0x06)
+        magic.copyInto(bytes, 0)
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(0x08, 0x12345678)
+        buf.putInt(0x14, 96)
+        buf.putInt(0x2C, 32)
+        buf.putShort(0x30, 64)
+        buf.putShort(0x34, 4)
+        buf.putShort(0x36, 7)
+        bytes[0x3C] = 2
+        val nameBytes = "scripts/mp/mi_menu.gsc".toByteArray(Charsets.US_ASCII)
+        nameBytes.copyInto(bytes, 64)
+
+        val info = T6GscObjInspector.inspect(bytes, "mi_menu.gsc")
+        assertTrue(info.isCompiledBinary)
+        assertEquals(T6BinaryKind.GSC_OBJ_V6, info.kind)
+        assertEquals("0x12345678", info.sourceCrcHex)
+        assertEquals("scripts/mp/mi_menu.gsc", info.scriptName)
+        assertEquals(4, info.exportsCount)
+        assertEquals(7, info.importsCount)
+        assertEquals(2, info.includeCount)
+    }
+
+    @Test
+    fun \`generador gscasm emite subrutinas y opcodes estilo gsc-tool\`() {
+        val file = GscFile(
+            name = "main.gsc",
+            isEntryPoint = true,
+            content = """
+                #include maps\\mp\\_utility;
+                init()
+                {
+                    level thread onConnect();
+                }
+                onConnect()
+                {
+                    self iPrintLn(&"MP_READY");
+                    wait 0.05;
+                }
+            """.trimIndent()
+        )
+        val asm = asmGenerator.generate(listOf(file), "mi_menu.gsc")
+        assertEquals(2, asm.functionCount)
+        assertEquals(1, asm.includeCount)
+        assertTrue(asm.asmCode.contains("%include maps\\\\mp\\\\_utility;"))
+        assertTrue(asm.asmCode.contains("sub_init()"))
+        assertTrue(asm.asmCode.contains("OP_ScriptThreadCall onConnect"))
+        assertTrue(asm.asmCode.contains("OP_GetIString &\\"MP_READY\\""))
+        assertTrue(asm.asmCode.contains("OP_CallBuiltinMethod iPrintLn"))
+        assertTrue(asm.asmCode.contains("OP_Wait"))
+    }
+
+    @Test
+    fun \`compilador nativo responde de forma segura en JVM sin libreria nativa\`() {
+        assertFalse(T6NativeCompiler.isAvailable())
+        assertEquals(
+            "scripts/mp/mi_menu.gsc",
+            T6NativeCompiler.buildT6ScriptPath(T6GameMode.MULTIPLAYER, "mi_menu")
+        )
+        assertEquals(
+            "scripts/zm/mi_zm.gsc",
+            T6NativeCompiler.buildT6ScriptPath(T6GameMode.ZOMBIES, "mi_zm.gsc")
+        )
+        val res = T6NativeCompiler.compileToT6Bytecode(
+            scriptPath = "mi_menu.gsc",
+            sourceCode = "init() { }",
+            gameMode = T6GameMode.MULTIPLAYER
+        )
+        assertTrue(res.isFailure)
     }
 }
 `,

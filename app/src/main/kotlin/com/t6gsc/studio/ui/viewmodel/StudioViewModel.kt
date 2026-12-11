@@ -12,8 +12,11 @@ import com.t6gsc.studio.data.model.T6ClientTarget
 import com.t6gsc.studio.data.model.T6GameMode
 import com.t6gsc.studio.engine.gsc.autocomplete.AutocompleteSuggestion
 import com.t6gsc.studio.engine.gsc.autocomplete.GscAutocompleteEngine
+import com.t6gsc.studio.engine.gsc.bundler.GscAsmGenerator
+import com.t6gsc.studio.engine.gsc.bundler.GscAsmResult
 import com.t6gsc.studio.engine.gsc.bundler.GscBundleResult
 import com.t6gsc.studio.engine.gsc.bundler.GscBundler
+import com.t6gsc.studio.engine.gsc.nativecompiler.T6NativeCompiler
 import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplate
 import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplates
 import com.t6gsc.studio.engine.gsc.templates.T6OptionGenerator
@@ -46,9 +49,13 @@ data class StudioUiState(
     val clientTarget: T6ClientTarget = T6ClientTarget.T6_REQUIEM,
     val bundleOutputName: String = "mi_menu.gsc",
     val bundleResult: GscBundleResult = GscBundleResult("", emptyList(), 0, 0, 0),
+    val asmResult: GscAsmResult = GscAsmResult("", 0, 0, 0),
     val exportFolderUri: Uri? = null,
     val exportFolderName: String? = null,
     val scrollToLineTrigger: Int? = null,
+    val nativeCompilerAvailable: Boolean = T6NativeCompiler.isAvailable(),
+    val nativeEngineVersion: String = T6NativeCompiler.engineVersion(),
+    val lastCompiledBytes: Int? = null,
     val statusMessage: String? = null
 ) {
     val activeFile: GscFile?
@@ -69,6 +76,7 @@ class StudioViewModel : ViewModel() {
     private val validator = GscValidator()
     private val autocomplete = GscAutocompleteEngine()
     private val bundler = GscBundler()
+    private val asmGenerator = GscAsmGenerator()
 
     private val _uiState = MutableStateFlow(createInitialState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -83,6 +91,7 @@ class StudioViewModel : ViewModel() {
             defaultProject.files.filter { it.id != firstFile.id }.map { it.content }
         )
         val bundle = bundler.bundle(defaultProject.files, minify = false)
+        val asm = asmGenerator.generate(defaultProject.files, "mi_menu.gsc")
 
         return StudioUiState(
             project = defaultProject,
@@ -90,18 +99,24 @@ class StudioViewModel : ViewModel() {
             editorValue = TextFieldValue(firstFile.content),
             reportsByFile = reports,
             suggestions = initialSuggestions,
-            bundleResult = bundle
+            bundleResult = bundle,
+            asmResult = asm,
+            nativeCompilerAvailable = T6NativeCompiler.isAvailable(),
+            nativeEngineVersion = T6NativeCompiler.engineVersion()
         )
     }
 
     fun selectTab(tab: StudioTab) {
         _uiState.update { state ->
-            val refreshedBundle = if (tab == StudioTab.BUNDLER) {
-                bundler.bundle(state.project.files, state.bundleMinify)
+            if (tab == StudioTab.BUNDLER) {
+                state.copy(
+                    selectedTab = tab,
+                    bundleResult = bundler.bundle(state.project.files, state.bundleMinify),
+                    asmResult = asmGenerator.generate(state.project.files, state.bundleOutputName)
+                )
             } else {
-                state.bundleResult
+                state.copy(selectedTab = tab)
             }
-            state.copy(selectedTab = tab, bundleResult = refreshedBundle)
         }
     }
 
@@ -122,7 +137,7 @@ class StudioViewModel : ViewModel() {
     fun addNewFile(rawName: String) {
         val cleanName = rawName.trim().let {
             if (it.isEmpty()) "nuevo_script.gsc"
-            else if (it.endsWith(".gsc", ignoreCase = true)) it
+            else if (it.endsWith(".gsc", ignoreCase = true) || it.endsWith(".gsh", ignoreCase = true)) it
             else "$it.gsc"
         }
 
@@ -305,7 +320,8 @@ class StudioViewModel : ViewModel() {
             val updatedProject = state.project.copy(files = updatedFiles)
             state.copy(
                 project = updatedProject,
-                bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify)
+                bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify),
+                asmResult = asmGenerator.generate(updatedProject.files, state.bundleOutputName)
             )
         }
     }
@@ -320,7 +336,12 @@ class StudioViewModel : ViewModel() {
     }
 
     fun setBundleOutputName(name: String) {
-        _uiState.update { it.copy(bundleOutputName = name) }
+        _uiState.update { state ->
+            state.copy(
+                bundleOutputName = name,
+                asmResult = asmGenerator.generate(state.project.files, name)
+            )
+        }
     }
 
     fun setGameMode(mode: T6GameMode) {
@@ -418,6 +439,111 @@ class StudioViewModel : ViewModel() {
         }
     }
 
+    fun compileAndExportT6Bytecode(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta de destino.") }
+            return
+        }
+
+        val bundle = bundler.bundle(state.project.files, state.bundleMinify)
+        if (bundle.outputCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para compilar.") }
+            return
+        }
+
+        val compiled = T6NativeCompiler.compileToT6Bytecode(
+            scriptPath = state.bundleOutputName,
+            sourceCode = bundle.outputCode,
+            gameMode = state.project.gameMode,
+            isClient = state.bundleOutputName.contains(".csc", ignoreCase = true),
+            projectFiles = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+        ).getOrElse { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error compilador T6: ${err.localizedMessage ?: "desconocido"}")
+            }
+            return
+        }
+
+        SafExporter.exportBinaryFile(
+            context = context,
+            treeUri = uri,
+            rawFileName = state.bundleOutputName,
+            bytes = compiled
+        ).onSuccess { exportedPath ->
+            val msg = if (T6BuiltinRegistry.isProtectedBaseScript(state.bundleOutputName)) {
+                "Compilado GSC_OBJ (${compiled.size} B) en $exportedPath (Aviso: renombra para no sobrescribir base)."
+            } else {
+                "Compilado T6 nativo OK (${compiled.size} B): $exportedPath"
+            }
+            _uiState.update {
+                it.copy(
+                    bundleResult = bundle,
+                    lastCompiledBytes = compiled.size,
+                    statusMessage = msg
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al guardar .gsc compilado: ${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun compileAndExportToGameStructure(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona la carpeta 't6r/data' o carpeta de mods.") }
+            return
+        }
+
+        val bundle = bundler.bundle(state.project.files, state.bundleMinify)
+        if (bundle.outputCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para compilar.") }
+            return
+        }
+
+        val compiled = T6NativeCompiler.compileToT6Bytecode(
+            scriptPath = state.bundleOutputName,
+            sourceCode = bundle.outputCode,
+            gameMode = state.project.gameMode,
+            isClient = state.bundleOutputName.contains(".csc", ignoreCase = true),
+            projectFiles = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+        ).getOrElse { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error compilador T6: ${err.localizedMessage ?: "desconocido"}")
+            }
+            return
+        }
+
+        SafExporter.exportBinaryGameModStructure(
+            context = context,
+            treeUri = uri,
+            gameMode = state.project.gameMode,
+            rawFileName = state.bundleOutputName,
+            bytes = compiled
+        ).onSuccess { exportedPath ->
+            val msg = if (T6BuiltinRegistry.isProtectedBaseScript(state.bundleOutputName)) {
+                "Binario guardado en $exportedPath (Aviso: renombra para evitar opcode 83)."
+            } else {
+                "Binario T6 compilado (${compiled.size} B) en $exportedPath"
+            }
+            _uiState.update {
+                it.copy(
+                    bundleResult = bundle,
+                    lastCompiledBytes = compiled.size,
+                    statusMessage = msg
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al guardar binario en estructura del juego: ${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
     fun exportModZip(context: Context) {
         val state = _uiState.value
         val uri = state.exportFolderUri
@@ -432,23 +558,93 @@ class StudioViewModel : ViewModel() {
             return
         }
 
+        val compiledBytecode = if (T6NativeCompiler.isAvailable()) {
+            T6NativeCompiler.compileToT6Bytecode(
+                scriptPath = state.bundleOutputName,
+                sourceCode = bundle.outputCode,
+                gameMode = state.project.gameMode,
+                isClient = state.bundleOutputName.contains(".csc", ignoreCase = true),
+                projectFiles = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+            ).getOrElse { err ->
+                _uiState.update {
+                    it.copy(statusMessage = "Error al compilar para ZIP: ${err.localizedMessage ?: "desconocido"}")
+                }
+                return
+            }
+        } else {
+            null
+        }
+
+        val asm = asmGenerator.generate(state.project.files, state.bundleOutputName)
         SafExporter.exportModZip(
             context = context,
             treeUri = uri,
             projectName = state.project.name,
             gameMode = state.project.gameMode,
             rawFileName = state.bundleOutputName,
-            content = bundle.outputCode
+            content = bundle.outputCode,
+            asmContent = asm.asmCode,
+            compiledBytecode = compiledBytecode
         ).onSuccess { zipPath ->
+            val compiledNote = compiledBytecode?.let { " (incluye GSC_OBJ ${it.size} B)" } ?: ""
             _uiState.update {
                 it.copy(
                     bundleResult = bundle,
-                    statusMessage = "Paquete Mod T6 (.zip) exportado: $zipPath"
+                    asmResult = asm,
+                    lastCompiledBytes = compiledBytecode?.size ?: it.lastCompiledBytes,
+                    statusMessage = "Paquete Mod T6 (.zip)$compiledNote exportado: $zipPath"
                 )
             }
         }.onFailure { err ->
             _uiState.update {
                 it.copy(statusMessage = "Error al crear ZIP: ${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    private fun buildVirtualProjectHeaders(
+        files: List<GscFile>,
+        gameMode: T6GameMode
+    ): Map<String, ByteArray> {
+        val map = linkedMapOf<String, ByteArray>()
+        for (file in files) {
+            val cleanName = file.name.replace('\\', '/')
+            val bytes = file.content.toByteArray(Charsets.UTF_8)
+            map[cleanName] = bytes
+            map["${gameMode.plutoniumSubfolder}/$cleanName"] = bytes
+        }
+        return map
+    }
+
+    fun exportGscAsm(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta de destino.") }
+            return
+        }
+
+        val asm = asmGenerator.generate(state.project.files, state.bundleOutputName)
+        if (asm.functionCount == 0 && asm.asmCode.isBlank()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados para generar .gscasm.") }
+            return
+        }
+
+        SafExporter.exportGscAsmFile(
+            context = context,
+            treeUri = uri,
+            rawFileName = state.bundleOutputName,
+            asmContent = asm.asmCode
+        ).onSuccess { asmPath ->
+            _uiState.update {
+                it.copy(
+                    asmResult = asm,
+                    statusMessage = "IR .gscasm exportado: $asmPath"
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al exportar .gscasm: ${err.localizedMessage ?: "desconocido"}")
             }
         }
     }
@@ -459,6 +655,8 @@ class StudioViewModel : ViewModel() {
         val firstFile = freshFiles.first()
         val reports = validateAllFiles(newProject)
         val bundle = bundler.bundle(freshFiles, _uiState.value.bundleMinify)
+        val nextOutName = if (template.id == "t6_requiem_safe_example") "t6r_ejemplo_menu.gsc" else _uiState.value.bundleOutputName
+        val asm = asmGenerator.generate(freshFiles, nextOutName)
 
         _uiState.update {
             it.copy(
@@ -468,8 +666,9 @@ class StudioViewModel : ViewModel() {
                 editorValue = TextFieldValue(firstFile.content),
                 reportsByFile = reports,
                 bundleResult = bundle,
+                asmResult = asm,
                 clientTarget = if (template.id == "t6_requiem_safe_example") T6ClientTarget.T6_REQUIEM else it.clientTarget,
-                bundleOutputName = if (template.id == "t6_requiem_safe_example") "t6r_ejemplo_menu.gsc" else it.bundleOutputName,
+                bundleOutputName = nextOutName,
                 statusMessage = "Plantilla '${template.title}' cargada en el editor."
             )
         }

@@ -55,14 +55,16 @@ git push -u origin main`;
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 p-6 bg-[#111827] border border-[#1F2937] rounded-lg">
         <div className="space-y-1.5 max-w-2xl">
           <div className="text-xs font-mono text-[#38BDF8]">
-            Kotlin + Jetpack Compose · MVVM · {ALL_ANDROID_PROJECT_FILES.length} archivos verificados
+            Kotlin + Jetpack Compose + NDK C++20 (xensik/gsc-tool JNI) · {ALL_ANDROID_PROJECT_FILES.length} archivos verificados
           </div>
           <h2 className="text-xl font-semibold text-[#F9FAFB]">
-            Proyecto Android y GitHub Actions listo para generar APK
+            Proyecto Android con Compilador T6 Nativo (NDK/JNI) y GitHub Actions
           </h2>
           <p className="text-sm text-[#9CA3AF]">
-            Descarga el proyecto completo en ZIP con <code className="text-[#E5E7EB]">.github/workflows/build-apk.yml</code> incluido.
-            Súbelo a tu repositorio de GitHub y descarga el APK compilado desde la pestaña Actions.
+            Descarga el proyecto completo en ZIP con puente JNI C++20 (<code className="text-[#E5E7EB]">CMakeLists.txt</code> +{' '}
+            <code className="text-[#E5E7EB]">t6_gsc_jni.cpp</code>) y <code className="text-[#E5E7EB]">.github/workflows/build-apk.yml</code>.
+            El workflow clona <code className="text-[#E5E7EB]">xensik/gsc-tool</code> automáticamente y compila el APK capaz de generar y descompilar binario{' '}
+            <code className="text-[#E5E7EB]">GSC_OBJ</code> directamente en Android sin Termux.
           </p>
         </div>
 
@@ -104,11 +106,11 @@ git push -u origin main`;
         </div>
 
         <div className="p-4 bg-[#111827] border border-[#1F2937] rounded-lg space-y-2">
-          <div className="text-xs font-mono text-[#F97316]">03. Descargar el APK</div>
+          <div className="text-xs font-mono text-[#F97316]">03. Descargar el APK con compilador</div>
           <p className="text-xs text-[#D1D5DB] leading-relaxed">
-            En GitHub entra a <strong className="text-[#F9FAFB]">Actions → Build T6 GSC Studio APK</strong>. El workflow usa{' '}
-            <code className="text-[#E5E7EB]">setup-gradle</code> (sin requerir wrapper JAR), ejecuta los tests y genera{' '}
-            <code className="text-[#E5E7EB]">T6-GSC-Studio-debug-apk</code> en Artifacts.
+            En GitHub entra a <strong className="text-[#F9FAFB]">Actions → Build T6 GSC Studio APK</strong>. El workflow instala CMake 3.22,
+            clona <code className="text-[#E5E7EB]">xensik/gsc-tool</code>, compila <code className="text-[#E5E7EB]">libt6gsc_native.so</code> (arm64/armv7/x86_64) y entrega{' '}
+            <code className="text-[#E5E7EB]">T6-GSC-Studio-debug-apk</code>.
           </p>
         </div>
       </div>

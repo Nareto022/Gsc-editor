@@ -19,3 +19,5 @@ captures/
 .cxx/
 *.apk
 *.aab
+/app/src/main/cpp/third_party/
+

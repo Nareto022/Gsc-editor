@@ -13,6 +13,7 @@ class GscParser {
     )
 
     private val controlKeywordsWithHeader = setOf("if", "for", "foreach", "while", "switch")
+    private val entityKeywords = setOf("self", "level", "game", "anim", "world")
 
     fun parse(rawTokens: List<GscToken>): GscParseResult {
         val tokens = rawTokens.filter {
@@ -22,6 +23,7 @@ class GscParser {
         }
 
         val includes = mutableListOf<GscInclude>()
+        val animtrees = mutableListOf<GscAnimtree>()
         val functions = mutableListOf<GscFunctionDecl>()
         val topLevelCalls = mutableListOf<GscFunctionCall>()
         val issues = mutableListOf<GscSyntaxIssue>()
@@ -38,10 +40,16 @@ class GscParser {
             }
 
             if (token.type == GscTokenType.DIRECTIVE) {
-                if (token.lexeme.equals("#include", ignoreCase = true)) {
-                    i = parseIncludeDirective(tokens, i, includes, issues)
-                } else {
-                    i = skipUntilSemicolonOrNewline(tokens, i + 1)
+                when {
+                    token.lexeme.equals("#include", ignoreCase = true) -> {
+                        i = parseIncludeDirective(tokens, i, includes, issues)
+                    }
+                    token.lexeme.equals("#using_animtree", ignoreCase = true) -> {
+                        i = parseUsingAnimtreeDirective(tokens, i, animtrees, issues)
+                    }
+                    else -> {
+                        i = skipUntilSemicolonOrNewline(tokens, i + 1)
+                    }
                 }
                 continue
             }
@@ -56,6 +64,11 @@ class GscParser {
                             val params = extractParamNames(tokens, next + 1, closeParen)
                             val closeBrace = findMatchingBrace(tokens, afterParen)
                             val bodyEnd = if (closeBrace != -1) closeBrace else tokens.lastIndex
+                            val endLine = if (closeBrace != -1) {
+                                tokens[closeBrace].line
+                            } else {
+                                tokens.getOrNull((bodyEnd - 1).coerceAtLeast(afterParen))?.line ?: token.line
+                            }
 
                             val bodyTokens = tokens.subList(afterParen + 1, bodyEnd)
                             val calls = extractCallsInBody(bodyTokens)
@@ -66,6 +79,7 @@ class GscParser {
                                     name = token.lexeme,
                                     params = params,
                                     line = token.line,
+                                    endLine = endLine,
                                     column = token.column,
                                     calls = calls
                                 )
@@ -85,6 +99,7 @@ class GscParser {
                         GscFunctionCall(
                             name = token.lexeme,
                             namespace = null,
+                            callKind = GscCallKind.FUNCTION,
                             isThreaded = false,
                             isPointerReference = false,
                             line = token.line,
@@ -97,7 +112,7 @@ class GscParser {
             i++
         }
 
-        return GscParseResult(includes, functions, topLevelCalls, issues)
+        return GscParseResult(includes, animtrees, functions, topLevelCalls, issues)
     }
 
     private fun checkBalancedDelimiters(tokens: List<GscToken>, issues: MutableList<GscSyntaxIssue>) {
@@ -244,6 +259,54 @@ class GscParser {
         return i
     }
 
+    private fun parseUsingAnimtreeDirective(
+        tokens: List<GscToken>,
+        startIndex: Int,
+        animtrees: MutableList<GscAnimtree>,
+        issues: MutableList<GscSyntaxIssue>
+    ): Int {
+        val directive = tokens[startIndex]
+        var i = startIndex + 1
+        var animtreeName = ""
+        var lastToken = directive
+        var foundSemicolon = false
+
+        while (i < tokens.size) {
+            val t = tokens[i]
+            if (t.type == GscTokenType.SEMICOLON) {
+                foundSemicolon = true
+                i++
+                break
+            }
+            if (t.type == GscTokenType.NEWLINE || t.type == GscTokenType.EOF) {
+                break
+            }
+            if (t.type == GscTokenType.STRING && animtreeName.isEmpty()) {
+                animtreeName = t.lexeme.removePrefix("\"").removeSuffix("\"")
+            }
+            lastToken = t
+            i++
+        }
+
+        if (animtreeName.isNotEmpty()) {
+            animtrees.add(GscAnimtree(animtreeName, directive.line, directive.column))
+        }
+
+        if (!foundSemicolon) {
+            issues.add(
+                GscSyntaxIssue(
+                    code = "MISSING_SEMICOLON",
+                    message = "Falta ';' al final de la directiva #using_animtree.",
+                    line = lastToken.line,
+                    column = lastToken.column + lastToken.lexeme.length,
+                    suggestion = "Ejemplo: #using_animtree(\"generic_human\");"
+                )
+            )
+        }
+
+        return i
+    }
+
     private fun checkMissingSemicolons(
         bodyTokens: List<GscToken>,
         issues: MutableList<GscSyntaxIssue>
@@ -290,6 +353,10 @@ class GscParser {
             if (parenDepth != 0 || bracketDepth != 0 || pendingControlHeader) continue
             if (!isStatementTerminable(current)) continue
 
+            if (next != null && next.type == GscTokenType.OPERATOR && next.lexeme == ":") {
+                continue
+            }
+
             if (next == null || next.type == GscTokenType.RBRACE) {
                 if (!wasJustControlHeader(significant, idx) && !current.lexeme.equals("else", ignoreCase = true)) {
                     issues.add(
@@ -324,6 +391,7 @@ class GscParser {
             GscTokenType.IDENTIFIER,
             GscTokenType.NUMBER,
             GscTokenType.STRING,
+            GscTokenType.ISTRING,
             GscTokenType.RPAREN,
             GscTokenType.RBRACKET -> true
             GscTokenType.OPERATOR -> token.lexeme == "++" || token.lexeme == "--"
@@ -352,7 +420,9 @@ class GscParser {
         if (next.type == GscTokenType.OPERATOR) {
             return next.lexeme != "!" && next.lexeme != "~"
         }
-        if (next.type == GscTokenType.KEYWORD && next.lexeme.equals("else", ignoreCase = true)) {
+        if (next.type == GscTokenType.KEYWORD &&
+            (next.lexeme.equals("else", ignoreCase = true) || next.lexeme.equals("while", ignoreCase = true))
+        ) {
             return true
         }
         return false
@@ -386,6 +456,17 @@ class GscParser {
         return false
     }
 
+    private fun isMethodReceiverToken(token: GscToken?): Boolean {
+        if (token == null) return false
+        if (token.type == GscTokenType.IDENTIFIER ||
+            token.type == GscTokenType.RPAREN ||
+            token.type == GscTokenType.RBRACKET
+        ) {
+            return true
+        }
+        return token.type == GscTokenType.KEYWORD && token.lexeme.lowercase() in entityKeywords
+    }
+
     private fun extractCallsInBody(bodyTokens: List<GscToken>): List<GscFunctionCall> {
         val tokens = bodyTokens.filter { it.type != GscTokenType.NEWLINE && it.type != GscTokenType.EOF }
         val calls = mutableListOf<GscFunctionCall>()
@@ -400,13 +481,21 @@ class GscParser {
                 val afterTarget = i + 2
                 val isCall = afterTarget < tokens.size && tokens[afterTarget].type == GscTokenType.LPAREN
                 val isThreaded = isPrecededByThread(tokens, if (namespace != null) i - 1 else i)
+                val isPointerReference = !isCall && namespace == null
+                val callKind = when {
+                    namespace != null -> GscCallKind.NAMESPACE
+                    isPointerReference -> GscCallKind.POINTER
+                    isThreaded -> GscCallKind.THREAD
+                    else -> GscCallKind.FUNCTION
+                }
 
                 calls.add(
                     GscFunctionCall(
                         name = target.lexeme,
                         namespace = namespace,
+                        callKind = callKind,
                         isThreaded = isThreaded,
-                        isPointerReference = !isCall && namespace == null,
+                        isPointerReference = isPointerReference,
                         line = target.line,
                         column = target.column
                     )
@@ -419,10 +508,17 @@ class GscParser {
                 val prev = if (i > 0) tokens[i - 1] else null
                 if (prev?.type != GscTokenType.DOUBLE_COLON) {
                     val isThreaded = prev?.type == GscTokenType.KEYWORD && prev.lexeme.equals("thread", ignoreCase = true)
+                    val isMethod = !isThreaded && isMethodReceiverToken(prev)
+                    val callKind = when {
+                        isThreaded -> GscCallKind.THREAD
+                        isMethod -> GscCallKind.METHOD
+                        else -> GscCallKind.FUNCTION
+                    }
                     calls.add(
                         GscFunctionCall(
                             name = t.lexeme,
                             namespace = null,
+                            callKind = callKind,
                             isThreaded = isThreaded,
                             isPointerReference = false,
                             line = t.line,

@@ -32,6 +32,7 @@ class GscSyntaxVisualTransformation(
                 GscTokenType.DIRECTIVE -> SpanStyle(color = T6Colors.SynDirective, fontWeight = FontWeight.Bold)
                 GscTokenType.KEYWORD -> SpanStyle(color = T6Colors.SynKeyword, fontWeight = FontWeight.SemiBold)
                 GscTokenType.STRING -> SpanStyle(color = T6Colors.SynString)
+                GscTokenType.ISTRING -> SpanStyle(color = T6Colors.SuccessGreen)
                 GscTokenType.NUMBER -> SpanStyle(color = T6Colors.SynNumber)
                 GscTokenType.COMMENT_LINE,
                 GscTokenType.COMMENT_BLOCK,

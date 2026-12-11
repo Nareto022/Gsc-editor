@@ -19,6 +19,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
@@ -36,6 +39,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -60,6 +67,7 @@ fun BundlerExportScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scrollState = rememberScrollState()
+    var previewAsm by remember { mutableStateOf(false) }
     val cleanFileName = state.bundleOutputName.trim().ifEmpty { "mi_menu.gsc" }.let {
         if (it.endsWith(".gsc", ignoreCase = true)) it else "$it.gsc"
     }
@@ -83,11 +91,51 @@ fun BundlerExportScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Empaquetador y Exportación T6",
+            text = "Empaquetador y Compilador T6",
             color = T6Colors.TextPrimary,
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
+
+        val engineTint = if (state.nativeCompilerAvailable) T6Colors.SuccessGreen else T6Colors.WarningAmber
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(engineTint.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                .border(1.dp, engineTint.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                .padding(10.dp)
+        ) {
+            Icon(
+                imageVector = if (state.nativeCompilerAvailable) Icons.Default.CheckCircle else Icons.Default.Warning,
+                contentDescription = null,
+                tint = engineTint,
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (state.nativeCompilerAvailable) {
+                        "Compilador Nativo Activo: ${state.nativeEngineVersion}"
+                    } else {
+                        "Motor Nativo no embebido (${state.nativeEngineVersion})"
+                    },
+                    color = T6Colors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = if (state.nativeCompilerAvailable) {
+                        "Genera bytecode binario GSC_OBJ listo para T6Requiem/Plutonium y descompila .gsc compilados al importarlos." +
+                            (state.lastCompiledBytes?.let { " • Último binario: $it B" } ?: "")
+                    } else {
+                        "Compila el APK mediante GitHub Actions para incluir libt6gsc_native.so (xensik/gsc-tool NDK) o exporta fuente + IR."
+                    },
+                    color = T6Colors.TextMuted,
+                    fontSize = 11.sp
+                )
+            }
+        }
 
         Text(text = "Cliente destino:", color = T6Colors.TextMuted, fontSize = 12.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -205,7 +253,7 @@ fun BundlerExportScreen(
                 }
 
                 Text(
-                    text = "Tamaño: ${state.bundleResult.originalCharCount} -> ${state.bundleResult.finalCharCount} bytes • ${state.bundleResult.uniqueIncludesCount} #includes únicos",
+                    text = "Tamaño: ${state.bundleResult.originalCharCount} -> ${state.bundleResult.finalCharCount} B • ${state.bundleResult.uniqueIncludesCount} #includes • ${state.asmResult.functionCount} subrutinas IR",
                     color = T6Colors.AccentCyan,
                     fontSize = 11.sp
                 )
@@ -237,24 +285,24 @@ fun BundlerExportScreen(
                     }
 
                     Button(
-                        onClick = { viewModel.exportBundledGsc(context) },
-                        colors = ButtonDefaults.buttonColors(containerColor = T6Colors.PrimaryOrange),
+                        onClick = { viewModel.compileAndExportT6Bytecode(context) },
+                        colors = ButtonDefaults.buttonColors(containerColor = T6Colors.SuccessGreen),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Exportar .gsc")
+                        Text("Compilar .gsc (T6)", fontSize = 12.sp)
                     }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
-                        onClick = { viewModel.exportToGameStructure(context) },
+                        onClick = { viewModel.compileAndExportToGameStructure(context) },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Build, contentDescription = null, tint = T6Colors.SuccessGreen, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("En ${state.project.gameMode.plutoniumSubfolder}", fontSize = 11.sp)
+                        Text("Binario en ${state.project.gameMode.plutoniumSubfolder}", fontSize = 10.sp)
                     }
 
                     Button(
@@ -266,6 +314,36 @@ fun BundlerExportScreen(
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Mod T6 (.zip)", fontSize = 11.sp)
                     }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { viewModel.exportBundledGsc(context) },
+                        colors = ButtonDefaults.buttonColors(containerColor = T6Colors.PrimaryOrange),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Fuente .gsc", fontSize = 11.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = { viewModel.exportToGameStructure(context) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Fuente ${state.project.gameMode.plutoniumSubfolder}", fontSize = 10.sp)
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = { viewModel.exportGscAsm(context) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Code, contentDescription = null, tint = T6Colors.SuccessGreen, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Exportar IR .gscasm (gsc-tool)", fontSize = 12.sp)
                 }
 
                 Text(
@@ -284,27 +362,33 @@ fun BundlerExportScreen(
                             .padding(10.dp)
                     ) {
                         Text(
-                            text = "T6Requiem 2.4.1 (evitar opcode 83): compila el .gsc en Termux antes de copiarlo y evita fast_restart.",
-                            color = T6Colors.WarningAmber,
+                            text = if (state.nativeCompilerAvailable) {
+                                "T6Requiem 2.4.1 (compilador interno listo): usa 'Compilar .gsc (T6)' o 'Binario en ${state.project.gameMode.plutoniumSubfolder}' directamente sobre t6r/data y evita fast_restart."
+                            } else {
+                                "T6Requiem 2.4.1 (evitar opcode 83): compila el .gsc en Termux o usa un APK compilado con NDK en GitHub Actions:"
+                            },
+                            color = if (state.nativeCompilerAvailable) T6Colors.SuccessGreen else T6Colors.WarningAmber,
                             fontSize = 11.sp
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = termuxCmd,
-                                color = T6Colors.AccentCyan,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(
-                                onClick = { clipboard.setText(AnnotatedString(termuxCmd)) },
-                                modifier = Modifier.size(28.dp)
+                        if (!state.nativeCompilerAvailable) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Copiar comando", tint = T6Colors.TextPrimary, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = termuxCmd,
+                                    color = T6Colors.AccentCyan,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { clipboard.setText(AnnotatedString(termuxCmd)) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = "Copiar comando", tint = T6Colors.TextPrimary, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
                     }
@@ -312,11 +396,33 @@ fun BundlerExportScreen(
             }
         }
 
-        Text(
-            text = "Vista previa del .gsc empaquetado:",
-            color = T6Colors.TextMuted,
-            fontSize = 12.sp
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !previewAsm,
+                    onClick = { previewAsm = false },
+                    label = { Text(".gsc", fontSize = 11.sp) }
+                )
+                FilterChip(
+                    selected = previewAsm,
+                    onClick = { previewAsm = true },
+                    label = { Text(".gscasm (IR)", fontSize = 11.sp) }
+                )
+            }
+            IconButton(
+                onClick = {
+                    val txt = if (previewAsm) state.asmResult.asmCode else state.bundleResult.outputCode
+                    clipboard.setText(AnnotatedString(txt))
+                },
+                modifier = Modifier.size(30.dp)
+            ) {
+                Icon(Icons.Default.ContentCopy, contentDescription = "Copiar vista previa", tint = T6Colors.TextPrimary, modifier = Modifier.size(16.dp))
+            }
+        }
 
         Surface(
             shape = RoundedCornerShape(8.dp),
@@ -328,8 +434,13 @@ fun BundlerExportScreen(
         ) {
             val previewVScroll = rememberScrollState()
             val previewHScroll = rememberScrollState()
+            val previewText = if (previewAsm) {
+                state.asmResult.asmCode
+            } else {
+                state.bundleResult.outputCode.ifBlank { "// Sin contenido para mostrar" }
+            }
             Text(
-                text = state.bundleResult.outputCode.ifBlank { "// Sin contenido para mostrar" },
+                text = previewText,
                 color = T6Colors.TextPrimary,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,

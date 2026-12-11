@@ -7,9 +7,18 @@ export interface GscInclude {
   usesForwardSlash: boolean;
 }
 
+export interface GscAnimtree {
+  name: string;
+  line: number;
+  column: number;
+}
+
+export type GscCallKind = 'FUNCTION' | 'METHOD' | 'THREAD' | 'POINTER' | 'NAMESPACE';
+
 export interface GscFunctionCall {
   name: string;
   namespace: string | null;
+  callKind: GscCallKind;
   isThreaded: boolean;
   isPointerReference: boolean;
   line: number;
@@ -20,6 +29,7 @@ export interface GscFunctionDecl {
   name: string;
   params: string[];
   line: number;
+  endLine: number;
   column: number;
   calls: GscFunctionCall[];
 }
@@ -35,6 +45,7 @@ export interface GscSyntaxIssue {
 
 export interface GscParseResult {
   includes: GscInclude[];
+  animtrees: GscAnimtree[];
   functions: GscFunctionDecl[];
   topLevelCalls: GscFunctionCall[];
   syntaxIssues: GscSyntaxIssue[];
@@ -48,6 +59,7 @@ interface DelimiterEntry {
 }
 
 const CONTROL_KEYWORDS = new Set(['if', 'for', 'foreach', 'while', 'switch']);
+const ENTITY_KEYWORDS = new Set(['self', 'level', 'game', 'anim', 'world']);
 
 export function parseGsc(rawTokens: GscToken[]): GscParseResult {
   const tokens = rawTokens.filter(
@@ -55,6 +67,7 @@ export function parseGsc(rawTokens: GscToken[]): GscParseResult {
   );
 
   const includes: GscInclude[] = [];
+  const animtrees: GscAnimtree[] = [];
   const functions: GscFunctionDecl[] = [];
   const topLevelCalls: GscFunctionCall[] = [];
   const syntaxIssues: GscSyntaxIssue[] = [];
@@ -70,8 +83,11 @@ export function parseGsc(rawTokens: GscToken[]): GscParseResult {
     }
 
     if (token.type === 'DIRECTIVE') {
-      if (token.lexeme.toLowerCase() === '#include') {
+      const lowerDir = token.lexeme.toLowerCase();
+      if (lowerDir === '#include') {
         i = parseIncludeDirective(tokens, i, includes, syntaxIssues);
+      } else if (lowerDir === '#using_animtree') {
+        i = parseUsingAnimtreeDirective(tokens, i, animtrees, syntaxIssues);
       } else {
         i = skipUntilSemicolonOrNewline(tokens, i + 1);
       }
@@ -89,6 +105,10 @@ export function parseGsc(rawTokens: GscToken[]): GscParseResult {
             const closeBrace = findMatchingBrace(tokens, afterParen);
             const bodyEnd = closeBrace !== -1 ? closeBrace : tokens.length - 1;
             const bodyTokens = tokens.slice(afterParen + 1, bodyEnd);
+            const endLine =
+              closeBrace !== -1
+                ? tokens[closeBrace].line
+                : tokens[Math.max(afterParen, bodyEnd - 1)]?.line ?? token.line;
 
             const calls = extractCallsInBody(bodyTokens);
             checkMissingSemicolons(bodyTokens, syntaxIssues);
@@ -97,6 +117,7 @@ export function parseGsc(rawTokens: GscToken[]): GscParseResult {
               name: token.lexeme,
               params,
               line: token.line,
+              endLine,
               column: token.column,
               calls,
             });
@@ -111,6 +132,7 @@ export function parseGsc(rawTokens: GscToken[]): GscParseResult {
         topLevelCalls.push({
           name: token.lexeme,
           namespace: null,
+          callKind: 'FUNCTION',
           isThreaded: false,
           isPointerReference: false,
           line: token.line,
@@ -122,7 +144,7 @@ export function parseGsc(rawTokens: GscToken[]): GscParseResult {
     i++;
   }
 
-  return { includes, functions, topLevelCalls, syntaxIssues };
+  return { includes, animtrees, functions, topLevelCalls, syntaxIssues };
 }
 
 function checkBalancedDelimiters(tokens: GscToken[], issues: GscSyntaxIssue[]): void {
@@ -253,6 +275,57 @@ function parseIncludeDirective(
   return i;
 }
 
+function parseUsingAnimtreeDirective(
+  tokens: GscToken[],
+  startIndex: number,
+  animtrees: GscAnimtree[],
+  issues: GscSyntaxIssue[]
+): number {
+  const directive = tokens[startIndex];
+  let i = startIndex + 1;
+  let animtreeName = '';
+  let lastToken = directive;
+  let foundSemicolon = false;
+
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t.type === 'SEMICOLON') {
+      foundSemicolon = true;
+      i++;
+      break;
+    }
+    if (t.type === 'NEWLINE' || t.type === 'EOF') {
+      break;
+    }
+    if (t.type === 'STRING' && !animtreeName) {
+      animtreeName = t.lexeme.replace(/^"|"$/g, '');
+    }
+    lastToken = t;
+    i++;
+  }
+
+  if (animtreeName) {
+    animtrees.push({
+      name: animtreeName,
+      line: directive.line,
+      column: directive.column,
+    });
+  }
+
+  if (!foundSemicolon) {
+    issues.push({
+      code: 'MISSING_SEMICOLON',
+      message: "Falta ';' al final de la directiva #using_animtree.",
+      line: lastToken.line,
+      column: lastToken.column + lastToken.lexeme.length,
+      suggestion: 'Ejemplo: #using_animtree("generic_human");',
+      isError: true,
+    });
+  }
+
+  return i;
+}
+
 function checkMissingSemicolons(bodyTokens: GscToken[], issues: GscSyntaxIssue[]): void {
   const significant = bodyTokens.filter((t) => t.type !== 'EOF');
   let parenDepth = 0;
@@ -293,6 +366,10 @@ function checkMissingSemicolons(bodyTokens: GscToken[], issues: GscSyntaxIssue[]
     if (parenDepth !== 0 || bracketDepth !== 0 || pendingControlHeader) continue;
     if (!isStatementTerminable(current)) continue;
 
+    if (next && next.type === 'OPERATOR' && next.lexeme === ':') {
+      continue;
+    }
+
     if (!next || next.type === 'RBRACE') {
       if (!wasJustControlHeader(significant, idx) && current.lexeme.toLowerCase() !== 'else') {
         issues.push({
@@ -325,6 +402,7 @@ function isStatementTerminable(token: GscToken): boolean {
     token.type === 'IDENTIFIER' ||
     token.type === 'NUMBER' ||
     token.type === 'STRING' ||
+    token.type === 'ISTRING' ||
     token.type === 'RPAREN' ||
     token.type === 'RBRACKET'
   ) {
@@ -358,7 +436,7 @@ function isContinuationToken(next: GscToken): boolean {
   if (next.type === 'OPERATOR') {
     return next.lexeme !== '!' && next.lexeme !== '~';
   }
-  if (next.type === 'KEYWORD' && next.lexeme.toLowerCase() === 'else') {
+  if (next.type === 'KEYWORD' && (next.lexeme.toLowerCase() === 'else' || next.lexeme.toLowerCase() === 'while')) {
     return true;
   }
   return false;
@@ -390,6 +468,14 @@ function wasJustControlHeader(tokens: GscToken[], currentIdx: number): boolean {
   return false;
 }
 
+function isMethodReceiverToken(token: GscToken | null): boolean {
+  if (!token) return false;
+  if (token.type === 'IDENTIFIER' || token.type === 'RPAREN' || token.type === 'RBRACKET') {
+    return true;
+  }
+  return token.type === 'KEYWORD' && ENTITY_KEYWORDS.has(token.lexeme.toLowerCase());
+}
+
 function extractCallsInBody(bodyTokens: GscToken[]): GscFunctionCall[] {
   const tokens = bodyTokens.filter((t) => t.type !== 'NEWLINE' && t.type !== 'EOF');
   const calls: GscFunctionCall[] = [];
@@ -404,12 +490,22 @@ function extractCallsInBody(bodyTokens: GscToken[]): GscFunctionCall[] {
       const afterTarget = i + 2;
       const isCall = afterTarget < tokens.length && tokens[afterTarget].type === 'LPAREN';
       const isThreaded = isPrecededByThread(tokens, namespace !== null ? i - 1 : i);
+      const isPointerReference = !isCall && namespace === null;
+      const callKind: GscCallKind =
+        namespace !== null
+          ? 'NAMESPACE'
+          : isPointerReference
+          ? 'POINTER'
+          : isThreaded
+          ? 'THREAD'
+          : 'FUNCTION';
 
       calls.push({
         name: target.lexeme,
         namespace,
+        callKind,
         isThreaded,
-        isPointerReference: !isCall && namespace === null,
+        isPointerReference,
         line: target.line,
         column: target.column,
       });
@@ -421,9 +517,12 @@ function extractCallsInBody(bodyTokens: GscToken[]): GscFunctionCall[] {
       const prev = i > 0 ? tokens[i - 1] : null;
       if (prev?.type !== 'DOUBLE_COLON') {
         const isThreaded = prev?.type === 'KEYWORD' && prev.lexeme.toLowerCase() === 'thread';
+        const isMethod = !isThreaded && isMethodReceiverToken(prev);
+        const callKind: GscCallKind = isThreaded ? 'THREAD' : isMethod ? 'METHOD' : 'FUNCTION';
         calls.push({
           name: t.lexeme,
           namespace: null,
+          callKind,
           isThreaded,
           isPointerReference: false,
           line: t.line,

@@ -1,37 +1,52 @@
 package com.t6gsc.studio
 
 import com.t6gsc.studio.data.model.GscFile
+import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.engine.gsc.binary.T6BinaryKind
+import com.t6gsc.studio.engine.gsc.binary.T6GscObjInspector
+import com.t6gsc.studio.engine.gsc.bundler.GscAsmGenerator
 import com.t6gsc.studio.engine.gsc.bundler.GscBundler
 import com.t6gsc.studio.engine.gsc.lexer.GscLexer
 import com.t6gsc.studio.engine.gsc.lexer.GscTokenType
+import com.t6gsc.studio.engine.gsc.nativecompiler.T6NativeCompiler
 import com.t6gsc.studio.engine.gsc.templates.T6MenuTemplates
 import com.t6gsc.studio.engine.gsc.validator.GscValidator
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class GscEngineTest {
 
     private val lexer = GscLexer()
     private val validator = GscValidator()
     private val bundler = GscBundler()
+    private val asmGenerator = GscAsmGenerator()
 
     @Test
-    fun `lexer reconoce directivas, comentarios dev y cadenas sin cerrar`() {
+    fun `lexer reconoce directivas, istring, operadores bitwise y comentarios dev`() {
         val code = """
             #include maps\mp\_utility;
             /# bloque dev #/
             init()
             {
+                flags = 1 << 2;
+                flags <<= 1;
+                self iPrintLn(&"MP_MATCH_STARTING");
                 self iPrintLn("sin cerrar);
             }
         """.trimIndent()
 
         val result = lexer.tokenize(code)
         assertTrue(result.tokens.any { it.type == GscTokenType.DIRECTIVE && it.lexeme == "#include" })
+        assertTrue(result.tokens.any { it.type == GscTokenType.ISTRING && it.lexeme == "&\"MP_MATCH_STARTING\"" })
+        assertTrue(result.tokens.any { it.type == GscTokenType.OPERATOR && it.lexeme == "<<" })
+        assertTrue(result.tokens.any { it.type == GscTokenType.OPERATOR && it.lexeme == "<<=" })
         assertTrue(result.tokens.any { it.type == GscTokenType.COMMENT_DEV })
         assertEquals(1, result.errors.size)
-        assertEquals(5, result.errors.first().line)
+        assertEquals(8, result.errors.first().line)
     }
 
     @Test
@@ -47,6 +62,28 @@ class GscEngineTest {
         val codes = report.issues.map { it.code }
         assertTrue("Debe detectar ';' faltante", "MISSING_SEMICOLON" in codes)
         assertTrue("Debe detectar '{' sin cerrar", "UNCLOSED_DELIMITER" in codes)
+    }
+
+    @Test
+    fun `validador acepta switch case y default sin falsos errores de punto y coma`() {
+        val code = """
+            init()
+            {
+                x = 1;
+                switch(x)
+                {
+                    case 0:
+                        self iPrintLn(&"MENU_ZERO");
+                        break;
+                    default:
+                        self iPrintLn("otro");
+                        break;
+                }
+            }
+        """.trimIndent()
+
+        val report = validator.validate("switch_ok.gsc", code)
+        assertEquals("No debe reportar errores en switch/case: ${report.issues}", 0, report.errorCount)
     }
 
     @Test
@@ -130,5 +167,79 @@ class GscEngineTest {
         assertTrue("MISSING_INCLUDE" in codes)
         assertTrue("MISSING_SEMICOLON" in codes)
         assertTrue("T6_CHAINED_OR_RISK" in codes)
+    }
+
+    @Test
+    fun `inspector GSC_OBJ T6 lee cabecera v6 y nombre de script`() {
+        val bytes = ByteArray(128)
+        val magic = byteArrayOf(0x80.toByte(), 0x47, 0x53, 0x43, 0x0D, 0x0A, 0x00, 0x06)
+        magic.copyInto(bytes, 0)
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(0x08, 0x12345678)
+        buf.putInt(0x14, 96)
+        buf.putInt(0x2C, 32)
+        buf.putShort(0x30, 64)
+        buf.putShort(0x34, 4)
+        buf.putShort(0x36, 7)
+        bytes[0x3C] = 2
+        val nameBytes = "scripts/mp/mi_menu.gsc".toByteArray(Charsets.US_ASCII)
+        nameBytes.copyInto(bytes, 64)
+
+        val info = T6GscObjInspector.inspect(bytes, "mi_menu.gsc")
+        assertTrue(info.isCompiledBinary)
+        assertEquals(T6BinaryKind.GSC_OBJ_V6, info.kind)
+        assertEquals("0x12345678", info.sourceCrcHex)
+        assertEquals("scripts/mp/mi_menu.gsc", info.scriptName)
+        assertEquals(4, info.exportsCount)
+        assertEquals(7, info.importsCount)
+        assertEquals(2, info.includeCount)
+    }
+
+    @Test
+    fun `generador gscasm emite subrutinas y opcodes estilo gsc-tool`() {
+        val file = GscFile(
+            name = "main.gsc",
+            isEntryPoint = true,
+            content = """
+                #include maps\mp\_utility;
+                init()
+                {
+                    level thread onConnect();
+                }
+                onConnect()
+                {
+                    self iPrintLn(&"MP_READY");
+                    wait 0.05;
+                }
+            """.trimIndent()
+        )
+        val asm = asmGenerator.generate(listOf(file), "mi_menu.gsc")
+        assertEquals(2, asm.functionCount)
+        assertEquals(1, asm.includeCount)
+        assertTrue(asm.asmCode.contains("%include maps\\mp\\_utility;"))
+        assertTrue(asm.asmCode.contains("sub_init()"))
+        assertTrue(asm.asmCode.contains("OP_ScriptThreadCall onConnect"))
+        assertTrue(asm.asmCode.contains("OP_GetIString &\"MP_READY\""))
+        assertTrue(asm.asmCode.contains("OP_CallBuiltinMethod iPrintLn"))
+        assertTrue(asm.asmCode.contains("OP_Wait"))
+    }
+
+    @Test
+    fun `compilador nativo responde de forma segura en JVM sin libreria nativa`() {
+        assertFalse(T6NativeCompiler.isAvailable())
+        assertEquals(
+            "scripts/mp/mi_menu.gsc",
+            T6NativeCompiler.buildT6ScriptPath(T6GameMode.MULTIPLAYER, "mi_menu")
+        )
+        assertEquals(
+            "scripts/zm/mi_zm.gsc",
+            T6NativeCompiler.buildT6ScriptPath(T6GameMode.ZOMBIES, "mi_zm.gsc")
+        )
+        val res = T6NativeCompiler.compileToT6Bytecode(
+            scriptPath = "mi_menu.gsc",
+            sourceCode = "init() { }",
+            gameMode = T6GameMode.MULTIPLAYER
+        )
+        assertTrue(res.isFailure)
     }
 }

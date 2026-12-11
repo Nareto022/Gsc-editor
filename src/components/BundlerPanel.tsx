@@ -1,6 +1,7 @@
 import React from 'react';
-import { Download, FolderOutput, Copy, Check, AlertTriangle, Archive } from 'lucide-react';
+import { Download, FolderOutput, Copy, Check, AlertTriangle, Archive, FileCode2 } from 'lucide-react';
 import type { GscBundleResult } from '../engine/gsc/bundler';
+import type { GscAsmResult } from '../engine/gsc/asm';
 import { isProtectedT6BaseScript } from '../engine/gsc/t6Registry';
 import {
   getClientScriptFolder,
@@ -16,6 +17,7 @@ interface BundlerPanelProps {
   minify: boolean;
   outputName: string;
   bundleResult: GscBundleResult;
+  asmResult: GscAsmResult;
   onChangeGameMode: (mode: T6GameMode) => void;
   onChangeClientTarget: (client: T6ClientTarget) => void;
   onToggleIncludeFile: (fileId: string) => void;
@@ -23,6 +25,7 @@ interface BundlerPanelProps {
   onChangeOutputName: (name: string) => void;
   onExportFolder: () => void;
   onDownloadFile: () => void;
+  onDownloadAsm: () => void;
   onDownloadModZip: () => void;
 }
 
@@ -33,6 +36,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
   minify,
   outputName,
   bundleResult,
+  asmResult,
   onChangeGameMode,
   onChangeClientTarget,
   onToggleIncludeFile,
@@ -40,19 +44,27 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
   onChangeOutputName,
   onExportFolder,
   onDownloadFile,
+  onDownloadAsm,
   onDownloadModZip,
 }) => {
   const [copied, setCopied] = React.useState(false);
   const [copiedCmd, setCopiedCmd] = React.useState(false);
+  const [previewMode, setPreviewMode] = React.useState<'GSC' | 'GSCASM'>('GSC');
 
   const normalizedOutputName = (outputName.trim() || 'main.gsc').toLowerCase().endsWith('.gsc')
     ? outputName.trim() || 'main.gsc'
     : `${outputName.trim()}.gsc`;
+  const asmOutputName = normalizedOutputName.replace(/\.gsc$/i, '.gscasm');
   const isProtectedOutput = isProtectedT6BaseScript(normalizedOutputName);
   const termuxCompileCmd = `gsc-tool -m comp -g t6 -s pc ${normalizedOutputName}`;
 
+  const previewContent =
+    previewMode === 'GSCASM'
+      ? asmResult.asmCode
+      : bundleResult.outputCode || '// Selecciona al menos un archivo para empaquetar.';
+
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(bundleResult.outputCode);
+    await navigator.clipboard.writeText(previewContent);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -70,7 +82,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
         <div>
           <h2 className="text-xl font-semibold text-[#F9FAFB]">Empaquetador y Exportación</h2>
           <p className="text-xs text-[#9CA3AF] mt-1">
-            Une tu base de menú, HUD y opciones en un único .gsc deduplicando directivas #include.
+            Une tu base de menú, HUD y opciones en un único .gsc o genera su IR .gscasm compatible con gsc-tool.
           </p>
         </div>
 
@@ -193,7 +205,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
           )}
 
           <div className="text-xs font-mono text-[#38BDF8] tabular-nums">
-            {bundleResult.originalCharCount} B → {bundleResult.finalCharCount} B · {bundleResult.uniqueIncludesCount} #includes únicos
+            {bundleResult.originalCharCount} B → {bundleResult.finalCharCount} B · {bundleResult.uniqueIncludesCount} #includes · {asmResult.functionCount} subrutinas IR
           </div>
 
           <div className="flex flex-col sm:flex-row gap-2.5">
@@ -215,14 +227,24 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onDownloadModZip}
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-[#0B0F17] bg-[#38BDF8] hover:bg-[#0EA5E9] rounded-md transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <Archive className="w-4 h-4" />
-            Exportar Paquete Mod T6 (.zip con {gameMode === 'MULTIPLAYER' ? 'scripts/mp' : 'scripts/zm'})
-          </button>
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <button
+              type="button"
+              onClick={onDownloadAsm}
+              className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] border border-[#374151] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <FileCode2 className="w-4 h-4 text-[#34D399]" />
+              Descargar .gscasm
+            </button>
+            <button
+              type="button"
+              onClick={onDownloadModZip}
+              className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-[#0B0F17] bg-[#38BDF8] hover:bg-[#0EA5E9] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Archive className="w-4 h-4" />
+              Mod T6 (.zip)
+            </button>
+          </div>
 
           <div className="space-y-2 pt-1 border-t border-[#1F2937]">
             <p className="text-xs text-[#9CA3AF] leading-relaxed">
@@ -259,10 +281,37 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
 
       {/* Right preview */}
       <div className="lg:col-span-7 bg-[#111827] border border-[#1F2937] rounded-lg overflow-hidden">
-        <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#1F2937]">
-          <span className="text-xs font-mono text-[#D1D5DB]">
-            Vista previa · {normalizedOutputName}
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#1F2937]">
+          <div className="flex items-center gap-3">
+            <div className="flex gap-1 p-0.5 bg-[#0B0F17] border border-[#1F2937] rounded-md">
+              <button
+                type="button"
+                onClick={() => setPreviewMode('GSC')}
+                className={`px-2.5 py-1 text-xs font-mono rounded transition-colors cursor-pointer ${
+                  previewMode === 'GSC'
+                    ? 'bg-[#F97316] text-[#0B0F17] font-semibold'
+                    : 'text-[#9CA3AF] hover:text-[#F9FAFB]'
+                }`}
+              >
+                .gsc
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewMode('GSCASM')}
+                className={`px-2.5 py-1 text-xs font-mono rounded transition-colors cursor-pointer ${
+                  previewMode === 'GSCASM'
+                    ? 'bg-[#34D399] text-[#0B0F17] font-semibold'
+                    : 'text-[#9CA3AF] hover:text-[#F9FAFB]'
+                }`}
+              >
+                .gscasm (IR)
+              </button>
+            </div>
+            <span className="text-xs font-mono text-[#D1D5DB]">
+              {previewMode === 'GSCASM' ? asmOutputName : normalizedOutputName}
+            </span>
+          </div>
+
           <button
             type="button"
             onClick={handleCopy}
@@ -273,7 +322,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
           </button>
         </div>
         <pre className="p-4 h-[520px] overflow-auto bg-[#080B11] text-xs font-mono leading-[19px] text-[#E5E7EB] whitespace-pre">
-          {bundleResult.outputCode || '// Selecciona al menos un archivo para empaquetar.'}
+          {previewContent}
         </pre>
       </div>
     </div>

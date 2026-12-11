@@ -6,6 +6,7 @@ enum class GscTokenType {
     IDENTIFIER,
     NUMBER,
     STRING,
+    ISTRING,
     OPERATOR,
     LBRACE,
     RBRACE,

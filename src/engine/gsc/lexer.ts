@@ -4,6 +4,7 @@ export type GscTokenType =
   | 'IDENTIFIER'
   | 'NUMBER'
   | 'STRING'
+  | 'ISTRING'
   | 'OPERATOR'
   | 'LBRACE'
   | 'RBRACE'
@@ -47,12 +48,15 @@ export const GSC_KEYWORDS = new Set<string>([
   'if', 'else', 'for', 'foreach', 'in', 'while', 'do',
   'switch', 'case', 'default', 'break', 'continue', 'return',
   'thread', 'wait', 'waittill', 'waittillmatch', 'waittillframeend',
-  'endon', 'notify', 'self', 'level', 'game', 'anim',
+  'endon', 'notify', 'breakpoint', 'self', 'level', 'game', 'anim',
+  'world', 'classes', 'structs', 'const', 'size',
   'true', 'false', 'undefined', 'is', 'dev'
 ]);
 
+const THREE_CHAR_OPS = new Set<string>(['<<=', '>>=']);
 const TWO_CHAR_OPS = new Set<string>([
-  '==', '!=', '<=', '>=', '&&', '||', '++', '--', '+=', '-=', '*=', '/=', '%='
+  '==', '!=', '<=', '>=', '&&', '||', '++', '--', '+=', '-=', '*=', '/=', '%=',
+  '<<', '>>', '&=', '|=', '^='
 ]);
 
 function isLetter(ch: string): boolean {
@@ -203,7 +207,7 @@ export function tokenizeGsc(source: string): GscLexResult {
       continue;
     }
 
-    // Directives (#include, #using_animtree)
+    // Directives (#include, #using_animtree, #pragma)
     if (ch === '#') {
       const start = index;
       const startCol = column;
@@ -217,6 +221,47 @@ export function tokenizeGsc(source: string): GscLexResult {
         type: 'DIRECTIVE',
         lexeme: source.slice(start, index),
         line,
+        column: startCol,
+        startOffset: start,
+        endOffset: index,
+      });
+      continue;
+    }
+
+    // Localized string literal &"..." (T6 / gsc-tool ISTRING)
+    if (ch === '&' && index + 1 < length && source[index + 1] === '"') {
+      const start = index;
+      const startLine = line;
+      const startCol = column;
+      index += 2;
+      column += 2;
+      let closed = false;
+      while (index < length) {
+        const c = source[index];
+        if (c === '\\' && index + 1 < length) {
+          index += 2;
+          column += 2;
+          continue;
+        }
+        if (c === '"') {
+          index++;
+          column++;
+          closed = true;
+          break;
+        }
+        if (c === '\n' || c === '\r') {
+          break;
+        }
+        index++;
+        column++;
+      }
+      if (!closed) {
+        errors.push({ message: 'Cadena localizada &"..." sin cerrar (")', line: startLine, column: startCol });
+      }
+      tokens.push({
+        type: 'ISTRING',
+        lexeme: source.slice(start, index),
+        line: startLine,
         column: startCol,
         startOffset: start,
         endOffset: index,
@@ -337,6 +382,24 @@ export function tokenizeGsc(source: string): GscLexResult {
       index += 2;
       column += 2;
       continue;
+    }
+
+    // 3-char operators (<<=, >>=)
+    if (index + 2 < length) {
+      const three = source.slice(index, index + 3);
+      if (THREE_CHAR_OPS.has(three)) {
+        tokens.push({
+          type: 'OPERATOR',
+          lexeme: three,
+          line,
+          column,
+          startOffset: index,
+          endOffset: index + 3,
+        });
+        index += 3;
+        column += 3;
+        continue;
+      }
     }
 
     // 2-char operators

@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useEffect, useState } from 'react';
 import { Plus, Upload, Wand2, X, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { tokenizeGsc, type GscTokenType } from '../engine/gsc/lexer';
+import { inspectT6BinaryGsc } from '../engine/gsc/gscObj';
 import { isKnownT6Function } from '../engine/gsc/t6Registry';
 import type { AutocompleteSuggestion } from '../engine/gsc/autocomplete';
 import type { GscValidationReport } from '../engine/gsc/validator';
@@ -41,6 +42,8 @@ function getTokenColorClass(type: GscTokenType, nextType?: GscTokenType, lexeme?
       return 'text-[#F87171] font-medium';
     case 'STRING':
       return 'text-[#93C5FD]';
+    case 'ISTRING':
+      return 'text-[#34D399]';
     case 'NUMBER':
       return 'text-[#60A5FA]';
     case 'COMMENT_LINE':
@@ -202,24 +205,10 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
     try {
       const buffer = await file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
-      const isT6Magic =
-        bytes.length >= 4 &&
-        bytes[0] === 0x80 &&
-        bytes[1] === 0x47 &&
-        bytes[2] === 0x53 &&
-        bytes[3] === 0x43;
-      const isGscBinMagic =
-        bytes.length >= 4 &&
-        bytes[0] === 0x47 &&
-        bytes[1] === 0x53 &&
-        bytes[2] === 0x43 &&
-        bytes[3] === 0x00;
-      const hasNullBytes = bytes.slice(0, 512).some((b) => b === 0);
+      const inspection = inspectT6BinaryGsc(bytes, file.name);
 
-      if (isT6Magic || isGscBinMagic || hasNullBytes) {
-        onNotify?.(
-          `'${file.name}' es bytecode GSC ya compilado. Descompílalo primero con: gsc-tool -m decomp -g t6 -s pc ${file.name}`
-        );
+      if (inspection.isCompiledBinary) {
+        onNotify?.(inspection.summaryText);
         return;
       }
 
@@ -280,7 +269,7 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".gsc,.txt"
+            accept=".gsc,.gscbin,.txt"
             onChange={handleImportChange}
             className="hidden"
           />

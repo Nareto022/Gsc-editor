@@ -7,8 +7,14 @@ class GscLexer {
             "if", "else", "for", "foreach", "in", "while", "do",
             "switch", "case", "default", "break", "continue", "return",
             "thread", "wait", "waittill", "waittillmatch", "waittillframeend",
-            "endon", "notify", "self", "level", "game", "anim",
+            "endon", "notify", "breakpoint", "self", "level", "game", "anim",
+            "world", "classes", "structs", "const", "size",
             "true", "false", "undefined", "is", "dev"
+        )
+        val THREE_CHAR_OPS = setOf("<<=", ">>=")
+        val TWO_CHAR_OPS = setOf(
+            "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=",
+            "<<", ">>", "&=", "|=", "^="
         )
     }
 
@@ -138,6 +144,41 @@ class GscLexer {
                 continue
             }
 
+            if (ch == '&' && index + 1 < length && source[index + 1] == '"') {
+                val start = index
+                val startLine = line
+                val startCol = column
+                index += 2
+                column += 2
+                var closed = false
+                while (index < length) {
+                    val c = source[index]
+                    if (c == '\\' && index + 1 < length) {
+                        index += 2
+                        column += 2
+                        continue
+                    }
+                    if (c == '"') {
+                        index++
+                        column++
+                        closed = true
+                        break
+                    }
+                    if (c == '\n' || c == '\r') {
+                        break
+                    }
+                    index++
+                    column++
+                }
+                if (!closed) {
+                    errors.add(GscLexError("Cadena localizada &\"...\" sin cerrar (\")", startLine, startCol))
+                }
+                tokens.add(
+                    GscToken(GscTokenType.ISTRING, source.substring(start, index), startLine, startCol, start, index)
+                )
+                continue
+            }
+
             if (ch == '"') {
                 val start = index
                 val startLine = line
@@ -223,9 +264,19 @@ class GscLexer {
                 continue
             }
 
+            if (index + 2 < length) {
+                val threeChar = source.substring(index, index + 3)
+                if (threeChar in THREE_CHAR_OPS) {
+                    tokens.add(GscToken(GscTokenType.OPERATOR, threeChar, line, column, index, index + 3))
+                    index += 3
+                    column += 3
+                    continue
+                }
+            }
+
             if (index + 1 < length) {
                 val twoChar = source.substring(index, index + 2)
-                if (twoChar in setOf("==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=")) {
+                if (twoChar in TWO_CHAR_OPS) {
                     tokens.add(GscToken(GscTokenType.OPERATOR, twoChar, line, column, index, index + 2))
                     index += 2
                     column += 2

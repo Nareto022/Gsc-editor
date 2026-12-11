@@ -129,6 +129,7 @@ function needsSpaceBetween(
 ): boolean {
   const isWord = (t: GscTokenType) => t === 'IDENTIFIER' || t === 'KEYWORD' || t === 'NUMBER';
   if (isWord(prevType) && isWord(nextType)) return true;
+  if (prevType === 'KEYWORD' && (nextType === 'STRING' || nextType === 'ISTRING')) return true;
 
   if (prevType === 'OPERATOR' && nextType === 'OPERATOR') {
     if (

@@ -7,6 +7,7 @@ import { AndroidGitHubPanel } from './components/AndroidGitHubPanel';
 import { validateGscProject } from './engine/gsc/validator';
 import { getAutocompleteSuggestions } from './engine/gsc/autocomplete';
 import { bundleGscFiles } from './engine/gsc/bundler';
+import { generateT6GscAsm } from './engine/gsc/asm';
 import {
   createMultiplayerTemplate,
   getPlutoniumSubfolder,
@@ -80,6 +81,11 @@ export default function App() {
   const bundleResult = useMemo(
     () => bundleGscFiles(project.files, minify),
     [project.files, minify]
+  );
+
+  const asmResult = useMemo(
+    () => generateT6GscAsm(project.files, outputName.trim() || 'mi_menu.gsc'),
+    [project.files, outputName]
   );
 
   const handleChangeCode = (newContent: string, newCursor: number) => {
@@ -212,6 +218,24 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadGscAsm = () => {
+    if (!asmResult.asmCode.trim()) {
+      setToast('Selecciona al menos un archivo para generar .gscasm.');
+      return;
+    }
+    const asmName = getCleanOutputFileName().replace(/\.gsc$/i, '.gscasm');
+    const blob = new Blob([asmResult.asmCode], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = asmName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setToast(`Descargado IR ${asmName}`);
+  };
+
   const handleExportToFolder = async () => {
     if (!bundleResult.outputCode.trim()) {
       setToast('Selecciona al menos un archivo para exportar.');
@@ -294,6 +318,7 @@ Script principal: ${scriptPath}
 
     const blob = createZipBlob([
       { path: scriptPath, content: bundleResult.outputCode },
+      { path: `ir/${baseName}.gscasm`, content: asmResult.asmCode },
       { path: 'mod.json', content: modJson },
       { path: 'compilar_t6r.sh', content: compileScript },
       { path: 'LEEME_INSTALACION.txt', content: readme },
@@ -416,6 +441,7 @@ Script principal: ${scriptPath}
             minify={minify}
             outputName={outputName}
             bundleResult={bundleResult}
+            asmResult={asmResult}
             onChangeGameMode={(mode: T6GameMode) =>
               setProject((prev) => ({ ...prev, gameMode: mode }))
             }
@@ -432,6 +458,7 @@ Script principal: ${scriptPath}
             onChangeOutputName={setOutputName}
             onExportFolder={handleExportToFolder}
             onDownloadFile={handleDownloadBundledGsc}
+            onDownloadAsm={handleDownloadGscAsm}
             onDownloadModZip={handleDownloadModZip}
           />
         )}

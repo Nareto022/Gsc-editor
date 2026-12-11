@@ -22,10 +22,18 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Aceptar licencias de Android SDK si faltan
+      - name: Instalar licencias y CMake 3.22.1 para NDK
         run: |
           if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" > /dev/null 2>&1 || true
+          fi
+
+      - name: Descargar motor nativo xensik/gsc-tool (T6 C++)
+        run: |
+          mkdir -p app/src/main/cpp/third_party
+          if [ ! -d "app/src/main/cpp/third_party/gsc-tool/.git" ]; then
+            git clone --depth 1 https://github.com/xensik/gsc-tool.git app/src/main/cpp/third_party/gsc-tool
           fi
 
       - name: Configurar Gradle 8.11.1 con caché
