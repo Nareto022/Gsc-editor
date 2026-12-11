@@ -49,10 +49,10 @@ object SafExporter {
                         isClient = fileName.contains(".csc", ignoreCase = true)
                     ).getOrElse { err ->
                         error(
-                            "El archivo es bytecode compilado (${inspection.kind.label}) y falló el descompilador nativo: ${err.localizedMessage ?: "error desconocido"}\n${inspection.summaryText}"
+                            "El archivo es bytecode compilado (${inspection.kind}) y falló el descompilador nativo: ${err.localizedMessage ?: "error desconocido"}\n${inspection.summaryText}"
                         )
                     }
-                    val headerComment = "// Descompilado con xensik/gsc-tool desde ${inspection.kind.label}" +
+                    val headerComment = "// Descompilado con xensik/gsc-tool desde ${inspection.kind}" +
                         (inspection.scriptName?.let { " ($it)" } ?: "") + "\n"
                     return@runCatching fileName to (headerComment + decompiled)
                 }
