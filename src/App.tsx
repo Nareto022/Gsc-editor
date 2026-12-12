@@ -4,6 +4,9 @@ import { ValidatorPanel } from './components/ValidatorPanel';
 import { BundlerPanel } from './components/BundlerPanel';
 import { TemplatesPanel } from './components/TemplatesPanel';
 import { AndroidGitHubPanel } from './components/AndroidGitHubPanel';
+import { CustomCamoPanel } from './components/CustomCamoPanel';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { validateGscProject } from './engine/gsc/validator';
 import { getAutocompleteSuggestions } from './engine/gsc/autocomplete';
 import { bundleGscFiles } from './engine/gsc/bundler';
@@ -22,7 +25,7 @@ import { isProtectedT6BaseScript } from './engine/gsc/t6Registry';
 import type { ValidationIssue } from './engine/gsc/validator';
 import type { AutocompleteSuggestion } from './engine/gsc/autocomplete';
 
-type WorkspaceTab = 'EDITOR' | 'VALIDATOR' | 'BUNDLER' | 'TEMPLATES' | 'ANDROID';
+type WorkspaceTab = 'EDITOR' | 'VALIDATOR' | 'BUNDLER' | 'TEMPLATES' | 'CAMOS' | 'ANDROID';
 
 const STORAGE_KEY = 't6_gsc_studio_project_v1';
 
@@ -51,6 +54,7 @@ export default function App() {
   const [clientTarget, setClientTarget] = useState<T6ClientTarget>('T6_REQUIEM');
   const [outputName, setOutputName] = useState('mi_menu.gsc');
   const [toast, setToast] = useState<string | null>(null);
+  const isOnline = useOnlineStatus();
 
   useEffect(() => {
     try {
@@ -344,6 +348,7 @@ Script principal: ${scriptPath}
     { id: 'EDITOR', label: 'Editor' },
     { id: 'VALIDATOR', label: 'Validador' },
     { id: 'BUNDLER', label: 'Empaquetar' },
+    { id: 'CAMOS', label: 'Camos' },
     { id: 'TEMPLATES', label: 'Plantillas' },
     { id: 'ANDROID', label: 'Android APK' },
   ];
@@ -383,7 +388,8 @@ Script principal: ${scriptPath}
           })}
         </nav>
 
-        <div className="shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton />
           <button
             type="button"
             onClick={handleDownloadBundledGsc}
@@ -470,8 +476,17 @@ Script principal: ${scriptPath}
           />
         )}
 
+        {activeTab === 'CAMOS' && <CustomCamoPanel onNotify={setToast} />}
+
         {activeTab === 'ANDROID' && <AndroidGitHubPanel />}
       </main>
+
+      {/* Offline indicator (solo visible sin conexión) */}
+      {!isOnline && (
+        <div className="fixed bottom-5 left-5 z-50 px-3.5 py-2 bg-[#111827] border border-[#F59E0B] rounded-md text-xs text-[#FCD34D] shadow-lg">
+          Modo sin Internet — Trabajando con caché offline local
+        </div>
+      )}
 
       {/* Transient feedback banner */}
       {toast && (

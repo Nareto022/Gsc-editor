@@ -1,6 +1,6 @@
 export interface ZipEntryInput {
   path: string;
-  content: string;
+  content: string | Uint8Array;
 }
 
 const CRC_TABLE = (() => {
@@ -46,7 +46,8 @@ export function createZipBlob(entries: ZipEntryInput[]): Blob {
   for (const entry of entries) {
     const cleanPath = entry.path.replace(/^\/+/, '');
     const nameBytes = encoder.encode(cleanPath);
-    const dataBytes = encoder.encode(entry.content);
+    const dataBytes =
+      entry.content instanceof Uint8Array ? entry.content : encoder.encode(entry.content);
     const checksum = crc32(dataBytes);
 
     // Local file header (30 bytes + filename)

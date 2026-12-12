@@ -11,6 +11,7 @@ import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -31,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.t6gsc.studio.ui.screens.BundlerExportScreen
+import com.t6gsc.studio.ui.screens.CustomCamosScreen
 import com.t6gsc.studio.ui.screens.EditorScreen
 import com.t6gsc.studio.ui.screens.TemplatesScreen
 import com.t6gsc.studio.ui.screens.ValidatorScreen
@@ -89,6 +91,7 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                         StudioTab.EDITOR -> Icons.Default.Code
                         StudioTab.VALIDATOR -> Icons.Default.BugReport
                         StudioTab.BUNDLER -> Icons.Default.Inventory2
+                        StudioTab.CAMOS -> Icons.Default.Palette
                         StudioTab.TEMPLATES -> Icons.Default.DashboardCustomize
                     }
                     NavigationBarItem(
@@ -117,6 +120,10 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                     viewModel = studioViewModel
                 )
                 StudioTab.BUNDLER -> BundlerExportScreen(
+                    state = state,
+                    viewModel = studioViewModel
+                )
+                StudioTab.CAMOS -> CustomCamosScreen(
                     state = state,
                     viewModel = studioViewModel
                 )

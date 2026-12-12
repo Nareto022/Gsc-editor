@@ -258,6 +258,112 @@ object SafExporter {
         }
     }
 
+    fun exportIwiFile(
+        context: Context,
+        treeUri: Uri,
+        rawFileName: String,
+        iwiBytes: ByteArray
+    ): Result<String> {
+        return runCatching {
+            val folder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+
+            val fileName = normalizeIwiName(rawFileName)
+            folder.findFile(fileName)?.delete()
+
+            val targetFile = folder.createFile("application/octet-stream", fileName)
+                ?: error("No se pudo crear '$fileName' en la carpeta elegida.")
+
+            context.contentResolver.openOutputStream(targetFile.uri, "w")?.use { stream ->
+                stream.write(iwiBytes)
+                stream.flush()
+            } ?: error("No se pudo abrir el flujo de escritura.")
+
+            "${folder.name ?: "Carpeta"}/$fileName"
+        }
+    }
+
+    fun exportIwiToImagesStructure(
+        context: Context,
+        treeUri: Uri,
+        rawFileName: String,
+        iwiBytes: ByteArray
+    ): Result<String> {
+        return runCatching {
+            val rootFolder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+
+            val imagesDir = rootFolder.findFile("images")?.takeIf { it.isDirectory }
+                ?: rootFolder.createDirectory("images")
+                ?: error("No se pudo crear la carpeta 'images'.")
+
+            val fileName = normalizeIwiName(rawFileName)
+            imagesDir.findFile(fileName)?.delete()
+
+            val targetFile = imagesDir.createFile("application/octet-stream", fileName)
+                ?: error("No se pudo crear '$fileName' dentro de images/.")
+
+            context.contentResolver.openOutputStream(targetFile.uri, "w")?.use { stream ->
+                stream.write(iwiBytes)
+                stream.flush()
+            } ?: error("No se pudo abrir el flujo de escritura.")
+
+            "${rootFolder.name ?: "Juego"}/images/$fileName"
+        }
+    }
+
+    fun exportCamoZip(
+        context: Context,
+        treeUri: Uri,
+        rawFileName: String,
+        iwiBytes: ByteArray,
+        modeLabel: String,
+        formatLabel: String,
+        resolution: Int
+    ): Result<String> {
+        return runCatching {
+            val folder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+
+            val fileName = normalizeIwiName(rawFileName)
+            val baseName = fileName.removeSuffix(".iwi").removeSuffix(".IWI")
+            val zipName = "${baseName}_T6_Camo.zip"
+            val iwiPath = "images/$fileName"
+
+            val readme = """
+                CUSTOM CAMO T6 EXPORTADO POR T6 GSC STUDIO
+                ===========================================
+                Archivo: $iwiPath
+                Formato: IWI v27 (0x1B) - $formatLabel - ${resolution}x$resolution
+                Tipo: $modeLabel
+
+                1) T6REQUIEM 2.4.1 (ANDROID):
+                   Copia la carpeta 'images' dentro de 't6r/data/' de modo que quede:
+                   t6r/data/images/$fileName
+
+                2) PLUTONIUM T6 (PC):
+                   Copia la carpeta 'images' dentro de:
+                   %localappdata%\Plutonium\storage\t6\
+                   Resultado: %localappdata%\Plutonium\storage\t6\images\$fileName
+
+                NOTA: Los camos .iwi reemplazan el asset del mismo nombre y no causan error opcode 83.
+            """.trimIndent() + "\n"
+
+            folder.findFile(zipName)?.delete()
+            val targetZip = folder.createFile("application/zip", zipName)
+                ?: error("No se pudo crear '$zipName' en la carpeta elegida.")
+
+            context.contentResolver.openOutputStream(targetZip.uri, "w")?.use { out ->
+                ZipOutputStream(out).use { zos ->
+                    writeZipBinaryEntry(zos, iwiPath, iwiBytes)
+                    writeZipEntry(zos, "LEEME_CAMOS.txt", readme)
+                }
+            } ?: error("No se pudo escribir el archivo ZIP de camo.")
+
+            "${folder.name ?: "Carpeta"}/$zipName"
+        }
+    }
+
     private fun writeZipEntry(zos: ZipOutputStream, path: String, content: String) {
         writeZipBinaryEntry(zos, path, content.toByteArray(Charsets.UTF_8))
     }
@@ -271,5 +377,10 @@ object SafExporter {
     private fun normalizeGscName(rawFileName: String): String {
         val trimmed = rawFileName.trim().ifEmpty { "mi_menu" }
         return if (trimmed.endsWith(".gsc", ignoreCase = true)) trimmed else "$trimmed.gsc"
+    }
+
+    private fun normalizeIwiName(rawFileName: String): String {
+        val trimmed = rawFileName.trim().ifEmpty { "camo_custom_col" }
+        return if (trimmed.endsWith(".iwi", ignoreCase = true)) trimmed else "$trimmed.iwi"
     }
 }

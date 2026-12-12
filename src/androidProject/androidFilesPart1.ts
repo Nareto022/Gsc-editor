@@ -1,6 +1,7 @@
 import type { ZipEntryInput } from '../utils/zipBuilder';
 
 export interface AndroidProjectFile extends ZipEntryInput {
+  content: string;
   category: 'Gradle y CI' | 'Motor GSC' | 'Datos y Templates' | 'UI Compose' | 'Tests';
   description: string;
 }

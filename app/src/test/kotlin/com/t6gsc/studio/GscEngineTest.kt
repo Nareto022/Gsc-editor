@@ -2,6 +2,9 @@ package com.t6gsc.studio
 
 import com.t6gsc.studio.data.model.GscFile
 import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.engine.camo.CamoAdjustments
+import com.t6gsc.studio.engine.camo.IwiPixelFormat
+import com.t6gsc.studio.engine.camo.T6IwiEncoder
 import com.t6gsc.studio.engine.gsc.binary.T6BinaryKind
 import com.t6gsc.studio.engine.gsc.binary.T6GscObjInspector
 import com.t6gsc.studio.engine.gsc.bundler.GscAsmGenerator
@@ -241,5 +244,24 @@ class GscEngineTest {
             gameMode = T6GameMode.MULTIPLAYER
         )
         assertTrue(res.isFailure)
+    }
+
+    @Test
+    fun `codificador IWI v27 genera cabecera BO2 0x1B valida con DXT5 y mipmaps`() {
+        val raw = T6IwiEncoder.generateProceduralArgb("afterlife_arc", 64)
+        val adj = CamoAdjustments(resolution = 64, format = IwiPixelFormat.DXT5, blackToAlphaGlow = true)
+        val processed = T6IwiEncoder.processCamoArgb(raw, 64, 64, adj)
+        val iwi = T6IwiEncoder.buildT6IwiBinary(processed, 64, 64, IwiPixelFormat.DXT5, "camo_afterlife_col")
+
+        val info = T6IwiEncoder.inspectIwiHeader(iwi.bytes)
+        assertTrue("Cabecera IWi v27 debe ser valida", info.valid)
+        assertEquals("IWi", info.magic)
+        assertEquals(0x1B, info.version)
+        assertEquals(0x0D, info.formatCode)
+        assertEquals(64, info.width)
+        assertEquals(64, info.height)
+        assertEquals(7, iwi.mipMapCount)
+        assertEquals(iwi.bytes.size, info.totalExpectedBytes)
+        assertEquals("camo_afterlife_col.iwi", iwi.fileName)
     }
 }
