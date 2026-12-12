@@ -17,7 +17,7 @@ class GscSyntaxVisualTransformation(
 
     override fun filter(text: AnnotatedString): TransformedText {
         val raw = text.text
-        if (raw.isEmpty()) {
+        if (raw.isEmpty() || raw.length > 50_000) {
             return TransformedText(text, OffsetMapping.Identity)
         }
 

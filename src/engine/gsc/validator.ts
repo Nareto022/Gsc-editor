@@ -256,11 +256,13 @@ export function validateGscProject(
     const combined = [...base.issues, ...crossFileWarnings].sort(
       (a, b) => a.line - b.line || a.column - b.column
     );
+    const totalErrors = combined.filter((i) => i.severity === 'ERROR').length;
+    const totalWarnings = combined.filter((i) => i.severity === 'WARNING').length;
     reports[file.name] = {
-      issues: combined,
+      issues: combined.length > 300 ? combined.slice(0, 300) : combined,
       parseResult: base.parseResult,
-      errorCount: combined.filter((i) => i.severity === 'ERROR').length,
-      warningCount: combined.filter((i) => i.severity === 'WARNING').length,
+      errorCount: totalErrors,
+      warningCount: totalWarnings,
     };
   }
 

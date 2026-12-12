@@ -64,10 +64,21 @@ class GscAutocompleteEngine(
         val prefix = extractPrefix(currentCode, safeCursor)
 
         val userFunctions = mutableSetOf<String>()
+        val fastFnRegex = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:\r?\n\s*)?\{""", RegexOption.MULTILINE)
         for (source in listOf(currentCode) + otherProjectFilesCode) {
-            val tokens = lexer.tokenize(source).tokens
-            val parsed = parser.parse(tokens)
-            parsed.functions.forEach { userFunctions.add(it.name) }
+            if (source.length > 50_000) {
+                for (match in fastFnRegex.findAll(source)) {
+                    val fnName = match.groupValues.getOrNull(1).orEmpty()
+                    if (fnName.isNotEmpty() && fnName !in setOf("if", "for", "while", "switch", "foreach")) {
+                        userFunctions.add(fnName)
+                        if (userFunctions.size >= 300) break
+                    }
+                }
+            } else {
+                val tokens = lexer.tokenize(source).tokens
+                val parsed = parser.parse(tokens)
+                parsed.functions.forEach { userFunctions.add(it.name) }
+            }
         }
 
         val userSuggestions = userFunctions.sorted().map { fnName ->

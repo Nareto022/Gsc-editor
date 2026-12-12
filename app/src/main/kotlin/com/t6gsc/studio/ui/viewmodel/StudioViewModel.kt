@@ -10,11 +10,14 @@ import com.t6gsc.studio.data.model.GscFile
 import com.t6gsc.studio.data.model.GscProject
 import com.t6gsc.studio.data.model.T6ClientTarget
 import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.engine.camo.AnimationStyle
 import com.t6gsc.studio.engine.camo.CamoAdjustments
 import com.t6gsc.studio.engine.camo.CamoCategory
 import com.t6gsc.studio.engine.camo.CamoGameScope
+import com.t6gsc.studio.engine.camo.IwiBuildResult
 import com.t6gsc.studio.engine.camo.IwiPixelFormat
 import com.t6gsc.studio.engine.camo.T6CamoCatalog
+import com.t6gsc.studio.engine.camo.T6CamoSlot
 import com.t6gsc.studio.engine.camo.T6IwiEncoder
 import com.t6gsc.studio.engine.gsc.autocomplete.AutocompleteSuggestion
 import com.t6gsc.studio.engine.gsc.autocomplete.GscAutocompleteEngine
@@ -130,14 +133,17 @@ class StudioViewModel : ViewModel() {
 
     fun selectTab(tab: StudioTab) {
         _uiState.update { state ->
-            if (tab == StudioTab.BUNDLER) {
-                state.copy(
+            when (tab) {
+                StudioTab.BUNDLER -> state.copy(
                     selectedTab = tab,
                     bundleResult = bundler.bundle(state.project.files, state.bundleMinify),
                     asmResult = asmGenerator.generate(state.project.files, state.bundleOutputName)
                 )
-            } else {
-                state.copy(selectedTab = tab)
+                StudioTab.VALIDATOR -> state.copy(
+                    selectedTab = tab,
+                    reportsByFile = validateAllFiles(state.project)
+                )
+                else -> state.copy(selectedTab = tab)
             }
         }
     }
@@ -205,18 +211,31 @@ class StudioViewModel : ViewModel() {
 
     fun importGscFile(context: Context, uri: Uri) {
         SafExporter.readGscFile(context, uri).onSuccess { (fileName, content) ->
-            val imported = GscFile(name = fileName, content = content, isEntryPoint = false)
+            val linesCount = content.count { it == '\n' } + 1
+            val isMassive = content.length > 15_000 || linesCount >= 400
+            val imported = GscFile(
+                name = fileName,
+                content = content,
+                isEntryPoint = isMassive
+            )
             _uiState.update { state ->
-                val updatedProject = state.project.copy(files = state.project.files + imported)
-                val reports = validateAllFiles(updatedProject)
+                val updatedFiles = if (isMassive) listOf(imported) else (state.project.files + imported)
+                val updatedProject = state.project.copy(files = updatedFiles)
+                val reports = if (content.length > 80_000) emptyMap() else validateAllFiles(updatedProject)
+                val nextOutputName = if (isMassive && !T6BuiltinRegistry.isProtectedBaseScript(fileName)) {
+                    fileName
+                } else {
+                    state.bundleOutputName
+                }
                 state.copy(
                     selectedTab = StudioTab.EDITOR,
                     project = updatedProject,
                     activeFileId = imported.id,
                     editorValue = TextFieldValue(imported.content),
                     reportsByFile = reports,
+                    bundleOutputName = nextOutputName,
                     bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify),
-                    statusMessage = "Archivo '$fileName' importado."
+                    statusMessage = "Archivo '$fileName' importado ($linesCount líneas)."
                 )
             }
         }.onFailure { err ->
@@ -253,11 +272,20 @@ class StudioViewModel : ViewModel() {
     fun onCodeChanged(newValue: TextFieldValue) {
         _uiState.update { state ->
             val currentFile = state.activeFile ?: return@update state
-            val updatedFiles = state.project.files.map { file ->
-                if (file.id == currentFile.id) file.copy(content = newValue.text) else file
+            val textChanged = newValue.text != currentFile.content
+            val updatedFiles = if (textChanged) {
+                state.project.files.map { file ->
+                    if (file.id == currentFile.id) file.copy(content = newValue.text) else file
+                }
+            } else {
+                state.project.files
             }
-            val updatedProject = state.project.copy(files = updatedFiles)
-            val reports = validateAllFiles(updatedProject)
+            val updatedProject = if (textChanged) state.project.copy(files = updatedFiles) else state.project
+            val reports = if (!textChanged || newValue.text.length > 50_000) {
+                state.reportsByFile
+            } else {
+                validateAllFiles(updatedProject)
+            }
             val otherCodes = updatedFiles.filter { it.id != currentFile.id }.map { it.content }
             val (prefix, suggestions) = autocomplete.suggest(
                 newValue.text,
@@ -744,6 +772,13 @@ class StudioViewModel : ViewModel() {
 
     // ==================== CUSTOM CAMOS STUDIO (.IWI T6) ====================
 
+    private fun currentCamoSlot(state: StudioUiState = _uiState.value): T6CamoSlot {
+        val scoped = T6CamoCatalog.slotsForScope(state.camoGameScope)
+        return scoped.firstOrNull { it.id == state.camoSlotId }
+            ?: scoped.firstOrNull()
+            ?: T6CamoCatalog.slots.first()
+    }
+
     fun setCamoGameScope(scope: CamoGameScope) {
         val scoped = T6CamoCatalog.slotsForScope(scope)
         val matchingSlot = scoped.firstOrNull { it.category == _uiState.value.camoAdjustments.mode }
@@ -754,7 +789,7 @@ class StudioViewModel : ViewModel() {
                 mode = matchingSlot.category,
                 format = matchingSlot.recommendedFormat,
                 blackToAlphaGlow = matchingSlot.category == CamoCategory.ANIMATED,
-                glowBoost = if (matchingSlot.category == CamoCategory.ANIMATED) maxOf(state.camoAdjustments.glowBoost, 30) else 0
+                glowBoost = if (matchingSlot.category == CamoCategory.ANIMATED) maxOf(state.camoAdjustments.glowBoost, 50) else state.camoAdjustments.glowBoost
             )
             state.copy(
                 camoGameScope = scope,
@@ -776,7 +811,7 @@ class StudioViewModel : ViewModel() {
                 mode = mode,
                 format = if (mode == CamoCategory.ANIMATED) IwiPixelFormat.DXT5 else IwiPixelFormat.DXT1,
                 blackToAlphaGlow = mode == CamoCategory.ANIMATED,
-                glowBoost = if (mode == CamoCategory.ANIMATED) maxOf(state.camoAdjustments.glowBoost, 30) else 0
+                glowBoost = if (mode == CamoCategory.ANIMATED) maxOf(state.camoAdjustments.glowBoost, 50) else 0
             )
             state.copy(
                 camoSlotId = matchingSlot.id,
@@ -793,7 +828,8 @@ class StudioViewModel : ViewModel() {
             val nextAdj = state.camoAdjustments.copy(
                 mode = slot.category,
                 format = slot.recommendedFormat,
-                blackToAlphaGlow = slot.category == CamoCategory.ANIMATED
+                blackToAlphaGlow = slot.category == CamoCategory.ANIMATED,
+                glowBoost = if (slot.category == CamoCategory.ANIMATED && state.camoAdjustments.glowBoost == 0) 50 else state.camoAdjustments.glowBoost
             )
             state.copy(
                 camoSlotId = slot.id,
@@ -808,16 +844,39 @@ class StudioViewModel : ViewModel() {
         _uiState.update { it.copy(camoOutputName = name) }
     }
 
+    fun resetCamo() {
+        val slot = currentCamoSlot()
+        val defaultRecipe = T6CamoCatalog.recipes.first()
+        val nextAdj = CamoAdjustments(
+            mode = slot.category,
+            animationStyle = AnimationStyle.LAYERED,
+            resolution = 512,
+            format = slot.recommendedFormat,
+            tileRepeat = 1,
+            rotationDeg = 0,
+            blackToAlphaGlow = slot.category == CamoCategory.ANIMATED,
+            glowBoost = 50
+        )
+        _uiState.update { state ->
+            state.copy(
+                camoUploadedImageName = null,
+                camoUploadedArgb = null,
+                camoRecipeId = defaultRecipe.id,
+                camoOutputName = slot.defaultFileName,
+                camoAdjustments = nextAdj,
+                camoPreviewArgb = buildPreviewPixels(null, 256, defaultRecipe.id, nextAdj),
+                statusMessage = "Camo reiniciado para ${slot.equipName}."
+            )
+        }
+    }
+
     fun selectCamoRecipe(recipeId: String) {
         val recipe = T6CamoCatalog.recipes.firstOrNull { it.id == recipeId } ?: return
         _uiState.update { state ->
             val nextAdj = state.camoAdjustments.copy(
-                mode = recipe.category,
-                format = if (recipe.category == CamoCategory.ANIMATED) IwiPixelFormat.DXT5 else IwiPixelFormat.DXT1,
                 brightness = recipe.defaultBrightness,
                 contrast = recipe.defaultContrast,
                 saturation = recipe.defaultSaturation,
-                blackToAlphaGlow = recipe.defaultBlackToAlpha,
                 glowBoost = recipe.defaultGlowBoost
             )
             state.copy(
@@ -881,8 +940,9 @@ class StudioViewModel : ViewModel() {
         return T6IwiEncoder.processCamoArgb(src, srcSize, srcSize, previewAdj)
     }
 
-    private fun compileCurrentCamoIwi(): Pair<String, ByteArray> {
+    private fun compileCurrentCamoPack(): List<IwiBuildResult> {
         val state = _uiState.value
+        val slot = currentCamoSlot(state)
         val adj = state.camoAdjustments
         val targetSize = adj.resolution
         val uploaded = state.camoUploadedArgb
@@ -891,15 +951,14 @@ class StudioViewModel : ViewModel() {
         } else {
             T6IwiEncoder.generateProceduralArgb(state.camoRecipeId, targetSize) to targetSize
         }
-        val processed = T6IwiEncoder.processCamoArgb(src, srcSize, srcSize, adj)
-        val built = T6IwiEncoder.buildT6IwiBinary(
-            argbTopLevel = processed,
-            width = targetSize,
-            height = targetSize,
-            format = adj.format,
-            rawFileName = state.camoOutputName
+        val processed = T6IwiEncoder.processCamoArgb(src, srcSize, srcSize, adj, targetSize, targetSize)
+        return T6IwiEncoder.buildCamoPackFiles(
+            slot = slot,
+            processedSquare = processed,
+            squareSize = targetSize,
+            adj = adj,
+            primaryOverrideName = state.camoOutputName
         )
-        return built.fileName to built.bytes
     }
 
     fun exportCamoIwiDirect(context: Context) {
@@ -908,9 +967,9 @@ class StudioViewModel : ViewModel() {
             _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta destino.") }
             return
         }
-        val (fileName, bytes) = compileCurrentCamoIwi()
-        SafExporter.exportIwiFile(context, uri, fileName, bytes).onSuccess { path ->
-            _uiState.update { it.copy(statusMessage = "Camo .iwi guardado (${bytes.size / 1024} KB): $path") }
+        val primary = compileCurrentCamoPack().first()
+        SafExporter.exportIwiFile(context, uri, primary.fileName, primary.bytes).onSuccess { path ->
+            _uiState.update { it.copy(statusMessage = "Camo .iwi principal guardado (${primary.bytes.size / 1024} KB): $path") }
         }.onFailure { err ->
             _uiState.update { it.copy(statusMessage = "Error al exportar .iwi: ${err.localizedMessage ?: "desconocido"}") }
         }
@@ -922,9 +981,13 @@ class StudioViewModel : ViewModel() {
             _uiState.update { it.copy(statusMessage = "Primero selecciona la carpeta 't6r/data' o carpeta de mods.") }
             return
         }
-        val (fileName, bytes) = compileCurrentCamoIwi()
-        SafExporter.exportIwiToImagesStructure(context, uri, fileName, bytes).onSuccess { path ->
-            _uiState.update { it.copy(statusMessage = "Camo listo en $path (${bytes.size / 1024} KB)") }
+        val pack = compileCurrentCamoPack()
+        SafExporter.exportMultiIwiToImagesStructure(
+            context = context,
+            treeUri = uri,
+            files = pack.map { it.fileName to it.bytes }
+        ).onSuccess { path ->
+            _uiState.update { it.copy(statusMessage = "${pack.size} archivos .iwi guardados en $path") }
         }.onFailure { err ->
             _uiState.update { it.copy(statusMessage = "Error al guardar en images/: ${err.localizedMessage ?: "desconocido"}") }
         }
@@ -937,17 +1000,24 @@ class StudioViewModel : ViewModel() {
             _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta destino.") }
             return
         }
-        val (fileName, bytes) = compileCurrentCamoIwi()
-        SafExporter.exportCamoZip(
+        val slot = currentCamoSlot(state)
+        val pack = compileCurrentCamoPack()
+        val styleText = if (slot.supportsAnimationStyle) {
+            state.camoAdjustments.animationStyle.label
+        } else {
+            state.camoAdjustments.mode.label
+        }
+        SafExporter.exportMultiIwiCamoZip(
             context = context,
             treeUri = uri,
-            rawFileName = fileName,
-            iwiBytes = bytes,
-            modeLabel = state.camoAdjustments.mode.label,
+            slotLabel = slot.label,
+            equipName = slot.equipName,
+            files = pack.map { it.fileName to it.bytes },
+            modeLabel = styleText,
             formatLabel = state.camoAdjustments.format.name,
             resolution = state.camoAdjustments.resolution
         ).onSuccess { path ->
-            _uiState.update { it.copy(statusMessage = "ZIP de Camo exportado: $path") }
+            _uiState.update { it.copy(statusMessage = "Pack Camo ZIP (${pack.size} .iwi) exportado: $path") }
         }.onFailure { err ->
             _uiState.update { it.copy(statusMessage = "Error al exportar ZIP de camo: ${err.localizedMessage ?: "desconocido"}") }
         }

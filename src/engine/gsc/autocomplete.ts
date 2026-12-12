@@ -62,10 +62,23 @@ export function getAutocompleteSuggestions(
   const prefix = currentCode.slice(start + 1, safeCursor);
 
   const userFns = new Set<string>();
+  const fastFnRegex = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:\r?\n\s*)?\{/gm;
   for (const src of [currentCode, ...otherCodes]) {
-    const parsed = parseGsc(tokenizeGsc(src).tokens);
-    for (const fn of parsed.functions) {
-      userFns.add(fn.name);
+    if (src.length > 60_000) {
+      let match: RegExpExecArray | null;
+      fastFnRegex.lastIndex = 0;
+      while ((match = fastFnRegex.exec(src)) !== null) {
+        const name = match[1];
+        if (name && name !== 'if' && name !== 'for' && name !== 'while' && name !== 'switch' && name !== 'foreach') {
+          userFns.add(name);
+          if (userFns.size > 400) break;
+        }
+      }
+    } else {
+      const parsed = parseGsc(tokenizeGsc(src).tokens);
+      for (const fn of parsed.functions) {
+        userFns.add(fn.name);
+      }
     }
   }
 

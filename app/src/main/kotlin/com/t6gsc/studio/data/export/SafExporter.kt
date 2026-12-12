@@ -27,13 +27,18 @@ object SafExporter {
         return runCatching {
             val doc = DocumentFile.fromSingleUri(context, fileUri)
             val rawName = doc?.name ?: "importado.gsc"
-            val fileName = if (
-                rawName.endsWith(".gsc", ignoreCase = true) ||
-                rawName.endsWith(".gsh", ignoreCase = true)
-            ) {
-                rawName
+            val strippedTxt = if (rawName.endsWith(".txt", ignoreCase = true)) {
+                rawName.dropLast(4).ifBlank { "importado" }
             } else {
-                "$rawName.gsc"
+                rawName
+            }
+            val fileName = if (
+                strippedTxt.endsWith(".gsc", ignoreCase = true) ||
+                strippedTxt.endsWith(".gsh", ignoreCase = true)
+            ) {
+                strippedTxt
+            } else {
+                "$strippedTxt.gsc"
             }
 
             val bytes = context.contentResolver.openInputStream(fileUri)?.use { input ->
@@ -289,26 +294,46 @@ object SafExporter {
         rawFileName: String,
         iwiBytes: ByteArray
     ): Result<String> {
+        return exportMultiIwiToImagesStructure(
+            context = context,
+            treeUri = treeUri,
+            files = listOf(normalizeIwiName(rawFileName) to iwiBytes)
+        )
+    }
+
+    fun exportMultiIwiToImagesStructure(
+        context: Context,
+        treeUri: Uri,
+        files: List<Pair<String, ByteArray>>
+    ): Result<String> {
         return runCatching {
             val rootFolder = DocumentFile.fromTreeUri(context, treeUri)
                 ?: error("No se pudo acceder a la carpeta seleccionada.")
 
-            val imagesDir = rootFolder.findFile("images")?.takeIf { it.isDirectory }
-                ?: rootFolder.createDirectory("images")
-                ?: error("No se pudo crear la carpeta 'images'.")
+            val imagesDir = if (rootFolder.name.equals("images", ignoreCase = true)) {
+                rootFolder
+            } else {
+                rootFolder.findFile("images")?.takeIf { it.isDirectory }
+                    ?: rootFolder.createDirectory("images")
+                    ?: error("No se pudo crear la carpeta 'images'.")
+            }
 
-            val fileName = normalizeIwiName(rawFileName)
-            imagesDir.findFile(fileName)?.delete()
+            var exportedCount = 0
+            for ((rawName, bytes) in files) {
+                val fileName = normalizeIwiName(rawName)
+                imagesDir.findFile(fileName)?.delete()
 
-            val targetFile = imagesDir.createFile("application/octet-stream", fileName)
-                ?: error("No se pudo crear '$fileName' dentro de images/.")
+                val targetFile = imagesDir.createFile("application/octet-stream", fileName)
+                    ?: error("No se pudo crear '$fileName' dentro de images/.")
 
-            context.contentResolver.openOutputStream(targetFile.uri, "w")?.use { stream ->
-                stream.write(iwiBytes)
-                stream.flush()
-            } ?: error("No se pudo abrir el flujo de escritura.")
+                context.contentResolver.openOutputStream(targetFile.uri, "w")?.use { stream ->
+                    stream.write(bytes)
+                    stream.flush()
+                } ?: error("No se pudo abrir el flujo de escritura para $fileName.")
+                exportedCount++
+            }
 
-            "${rootFolder.name ?: "Juego"}/images/$fileName"
+            "${rootFolder.name ?: "Juego"}/images ($exportedCount .iwi)"
         }
     }
 
@@ -321,32 +346,61 @@ object SafExporter {
         formatLabel: String,
         resolution: Int
     ): Result<String> {
+        return exportMultiIwiCamoZip(
+            context = context,
+            treeUri = treeUri,
+            slotLabel = rawFileName,
+            equipName = rawFileName,
+            files = listOf(normalizeIwiName(rawFileName) to iwiBytes),
+            modeLabel = modeLabel,
+            formatLabel = formatLabel,
+            resolution = resolution
+        )
+    }
+
+    fun exportMultiIwiCamoZip(
+        context: Context,
+        treeUri: Uri,
+        slotLabel: String,
+        equipName: String,
+        files: List<Pair<String, ByteArray>>,
+        modeLabel: String,
+        formatLabel: String,
+        resolution: Int
+    ): Result<String> {
         return runCatching {
             val folder = DocumentFile.fromTreeUri(context, treeUri)
                 ?: error("No se pudo acceder a la carpeta seleccionada.")
 
-            val fileName = normalizeIwiName(rawFileName)
-            val baseName = fileName.removeSuffix(".iwi").removeSuffix(".IWI")
-            val zipName = "${baseName}_T6_Camo.zip"
-            val iwiPath = "images/$fileName"
+            val slug = equipName.lowercase()
+                .replace(Regex("[^a-z0-9]+"), "-")
+                .trim('-')
+                .ifEmpty { "custom-camo" }
+            val zipName = "T6_Camo_${slug}_Pack.zip"
+            val fileListText = files.joinToString("\n") { (name, bytes) ->
+                " - images/${normalizeIwiName(name)} (${bytes.size / 1024} KB)"
+            }
 
             val readme = """
-                CUSTOM CAMO T6 EXPORTADO POR T6 GSC STUDIO
-                ===========================================
-                Archivo: $iwiPath
-                Formato: IWI v27 (0x1B) - $formatLabel - ${resolution}x$resolution
-                Tipo: $modeLabel
+                CUSTOM CAMO PACK T6 EXPORTADO POR T6 GSC STUDIO
+                ================================================
+                Slot BO2 a equipar: $slotLabel
+                Formato base: IWI v27 (0x1B) - $formatLabel - ${resolution}x$resolution
+                Estilo: $modeLabel
+                Archivos incluidos (${files.size}):
+                $fileListText
 
                 1) T6REQUIEM 2.4.1 (ANDROID):
-                   Copia la carpeta 'images' dentro de 't6r/data/' de modo que quede:
-                   t6r/data/images/$fileName
+                   Copia la carpeta 'images' dentro de 't6r/data/' de modo que queden en:
+                   t6r/data/images/
 
                 2) PLUTONIUM T6 (PC):
                    Copia la carpeta 'images' dentro de:
                    %localappdata%\Plutonium\storage\t6\
-                   Resultado: %localappdata%\Plutonium\storage\t6\images\$fileName
 
-                NOTA: Los camos .iwi reemplazan el asset del mismo nombre y no causan error opcode 83.
+                3) EN EL JUEGO:
+                   Reinicia Black Ops 2 Multijugador y equipa '$equipName'.
+                   NOTA: Los camos .iwi son 100% visuales y no causan error opcode 83.
             """.trimIndent() + "\n"
 
             folder.findFile(zipName)?.delete()
@@ -355,7 +409,10 @@ object SafExporter {
 
             context.contentResolver.openOutputStream(targetZip.uri, "w")?.use { out ->
                 ZipOutputStream(out).use { zos ->
-                    writeZipBinaryEntry(zos, iwiPath, iwiBytes)
+                    for ((rawName, bytes) in files) {
+                        val fileName = normalizeIwiName(rawName)
+                        writeZipBinaryEntry(zos, "images/$fileName", bytes)
+                    }
                     writeZipEntry(zos, "LEEME_CAMOS.txt", readme)
                 }
             } ?: error("No se pudo escribir el archivo ZIP de camo.")

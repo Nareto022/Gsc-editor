@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { GscCodeEditor } from './components/GscCodeEditor';
 import { ValidatorPanel } from './components/ValidatorPanel';
-import { BundlerPanel } from './components/BundlerPanel';
+import { BundlerPanel, type CompiledBytecodeState } from './components/BundlerPanel';
 import { TemplatesPanel } from './components/TemplatesPanel';
 import { AndroidGitHubPanel } from './components/AndroidGitHubPanel';
 import { CustomCamoPanel } from './components/CustomCamoPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { validateGscProject } from './engine/gsc/validator';
-import { getAutocompleteSuggestions } from './engine/gsc/autocomplete';
+import { validateGscProject, type GscValidationReport, type ValidationIssue } from './engine/gsc/validator';
+import { getAutocompleteSuggestions, type AutocompleteSuggestion } from './engine/gsc/autocomplete';
 import { bundleGscFiles } from './engine/gsc/bundler';
 import { generateT6GscAsm } from './engine/gsc/asm';
 import {
@@ -22,8 +22,6 @@ import {
 } from './engine/gsc/templates';
 import { createZipBlob } from './utils/zipBuilder';
 import { isProtectedT6BaseScript } from './engine/gsc/t6Registry';
-import type { ValidationIssue } from './engine/gsc/validator';
-import type { AutocompleteSuggestion } from './engine/gsc/autocomplete';
 
 type WorkspaceTab = 'EDITOR' | 'VALIDATOR' | 'BUNDLER' | 'TEMPLATES' | 'CAMOS' | 'ANDROID';
 
@@ -44,6 +42,32 @@ function loadInitialProject(): GscProject {
   return createMultiplayerTemplate().project;
 }
 
+function normalizeImportedScriptName(rawName: string): string {
+  const cleaned = rawName.trim().replace(/\.(txt|gscbin)$/i, '');
+  if (!cleaned) return 'importado.gsc';
+  return cleaned.toLowerCase().endsWith('.gsc') || cleaned.toLowerCase().endsWith('.gsh')
+    ? cleaned
+    : `${cleaned}.gsc`;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('EDITOR');
   const [project, setProject] = useState<GscProject>(() => loadInitialProject());
@@ -56,17 +80,53 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const isOnline = useOnlineStatus();
 
+  const [compilerAvailable, setCompilerAvailable] = useState(false);
+  const [compilerEngine, setCompilerEngine] = useState('xensik/gsc-tool');
+  const [isCompiling, setIsCompiling] = useState(false);
+  const [compiledBinary, setCompiledBinary] = useState<CompiledBytecodeState | null>(null);
+  const [compileError, setCompileError] = useState<string | null>(null);
+
+  const [debouncedProject, setDebouncedProject] = useState<GscProject>(project);
+
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(project));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [project]);
+    let cancelled = false;
+    fetch('/api/compiler-status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { available?: boolean; engine?: string } | null) => {
+        if (cancelled || !data) return;
+        setCompilerAvailable(Boolean(data.available));
+        if (data.engine) setCompilerEngine(data.engine);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const totalProjectChars = useMemo(
+    () => project.files.reduce((acc, f) => acc + f.content.length, 0),
+    [project.files]
+  );
+
+  // Debounce heavy validation, bundling, and localStorage persistence so huge 30k-line files never lag
+  useEffect(() => {
+    const delayMs = totalProjectChars > 40_000 ? 450 : 80;
+    const timer = setTimeout(() => {
+      setDebouncedProject(project);
+      if (totalProjectChars <= 3_500_000) {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(project));
+        } catch {
+          // ignore storage quota errors on huge scripts
+        }
+      }
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [project, totalProjectChars]);
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 3200);
+    const timer = setTimeout(() => setToast(null), 3500);
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -75,25 +135,30 @@ export default function App() {
     [project.files, activeFileId]
   );
 
-  const reportsByFile = useMemo(() => validateGscProject(project.files), [project.files]);
+  const reportsByFile: Record<string, GscValidationReport> = useMemo(
+    () => validateGscProject(debouncedProject.files),
+    [debouncedProject.files]
+  );
 
   const { prefix: autocompletePrefix, suggestions } = useMemo(() => {
     const others = project.files.filter((f) => f.id !== activeFile.id).map((f) => f.content);
     return getAutocompleteSuggestions(activeFile.content, cursorPos, others);
-  }, [activeFile, project.files, cursorPos]);
+  }, [activeFile.content, activeFile.id, project.files, cursorPos]);
 
   const bundleResult = useMemo(
-    () => bundleGscFiles(project.files, minify),
-    [project.files, minify]
+    () => bundleGscFiles(debouncedProject.files, minify),
+    [debouncedProject.files, minify]
   );
 
   const asmResult = useMemo(
-    () => generateT6GscAsm(project.files, outputName.trim() || 'mi_menu.gsc'),
-    [project.files, outputName]
+    () => generateT6GscAsm(debouncedProject.files, outputName.trim() || 'mi_menu.gsc'),
+    [debouncedProject.files, outputName]
   );
 
   const handleChangeCode = (newContent: string, newCursor: number) => {
     setCursorPos(newCursor);
+    setCompiledBinary(null);
+    setCompileError(null);
     setProject((prev) => ({
       ...prev,
       files: prev.files.map((f) => (f.id === activeFile.id ? { ...f, content: newContent } : f)),
@@ -113,7 +178,7 @@ export default function App() {
     const clean = rawName.trim();
     const name = !clean
       ? 'nuevo_script.gsc'
-      : clean.toLowerCase().endsWith('.gsc')
+      : clean.toLowerCase().endsWith('.gsc') || clean.toLowerCase().endsWith('.gsh')
       ? clean
       : `${clean}.gsc`;
     const newFile: GscFile = {
@@ -126,6 +191,7 @@ export default function App() {
     setProject((prev) => ({ ...prev, files: [...prev.files, newFile] }));
     setActiveFileId(newFile.id);
     setCursorPos(0);
+    setCompiledBinary(null);
     setToast(`Archivo '${name}' creado.`);
   };
 
@@ -140,21 +206,71 @@ export default function App() {
       setActiveFileId(remaining[0].id);
       setCursorPos(0);
     }
+    setCompiledBinary(null);
   };
 
-  const handleImportFile = (rawName: string, content: string) => {
-    const name = rawName.toLowerCase().endsWith('.gsc') ? rawName : `${rawName}.gsc`;
+  const handleImportFile = (rawName: string, content: string, lineCount?: number, replaceAsStandalone = false) => {
+    const name = normalizeImportedScriptName(rawName);
+    const linesTotal = lineCount ?? content.split('\n').length;
+    const isMassiveOrTxt = rawName.toLowerCase().endsWith('.txt') || linesTotal >= 400;
+
     const imported: GscFile = {
       id: `import_${Date.now()}`,
       name,
       content,
-      isEntryPoint: false,
+      isEntryPoint: replaceAsStandalone || isMassiveOrTxt,
       includeInBundle: true,
     };
-    setProject((prev) => ({ ...prev, files: [...prev.files, imported] }));
-    setActiveFileId(imported.id);
+
+    if (replaceAsStandalone || isMassiveOrTxt) {
+      // Load standalone big menus (like Jiggy .txt) without mixing sample template functions
+      const nextProject: GscProject = {
+        ...project,
+        name: name.replace(/\.(gsc|gsh)$/i, ''),
+        files: [imported],
+      };
+      setProject(nextProject);
+      setDebouncedProject(nextProject);
+      setActiveFileId(imported.id);
+      if (!isProtectedT6BaseScript(name)) {
+        setOutputName(name);
+      }
+      setToast(`Script '${name}' cargado (${linesTotal.toLocaleString()} líneas) listo para compilar.`);
+    } else {
+      setProject((prev) => ({ ...prev, files: [...prev.files, imported] }));
+      setActiveFileId(imported.id);
+      setToast(`Archivo '${name}' importado (${linesTotal.toLocaleString()} líneas).`);
+    }
     setCursorPos(0);
-    setToast(`Archivo '${name}' importado.`);
+    setCompiledBinary(null);
+    setCompileError(null);
+  };
+
+  const handleImportBinary = async (rawName: string, bytes: Uint8Array, summaryText: string) => {
+    if (!compilerAvailable) {
+      setToast(summaryText);
+      return;
+    }
+    setToast(`Descompilando binario '${rawName}' con xensik/gsc-tool...`);
+    try {
+      const res = await fetch('/api/decompile-gsc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bytecodeBase64: bytesToBase64(bytes),
+          isClient: rawName.toLowerCase().includes('.csc'),
+          fixup: true,
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; sourceCode?: string; error?: string };
+      if (!res.ok || !data.ok || !data.sourceCode) {
+        setToast(data.error || summaryText);
+        return;
+      }
+      handleImportFile(rawName, data.sourceCode, undefined, true);
+    } catch {
+      setToast(summaryText);
+    }
   };
 
   const handleInsertOption = (addLine: string, fnBody: string) => {
@@ -175,9 +291,13 @@ export default function App() {
 
   const handleLoadTemplate = (tpl: T6MenuTemplate) => {
     const clonedFiles = tpl.project.files.map((f) => ({ ...f }));
-    setProject({ ...tpl.project, files: clonedFiles });
+    const nextProject = { ...tpl.project, files: clonedFiles };
+    setProject(nextProject);
+    setDebouncedProject(nextProject);
     setActiveFileId(clonedFiles[0].id);
     setCursorPos(0);
+    setCompiledBinary(null);
+    setCompileError(null);
     if (tpl.id === 't6_requiem_safe_example') {
       setClientTarget('T6_REQUIEM');
       setOutputName('t6r_ejemplo_menu.gsc');
@@ -188,7 +308,9 @@ export default function App() {
 
   const handleTestTemplateInValidator = (tpl: T6MenuTemplate) => {
     const clonedFiles = tpl.project.files.map((f) => ({ ...f }));
-    setProject({ ...tpl.project, files: clonedFiles });
+    const nextProject = { ...tpl.project, files: clonedFiles };
+    setProject(nextProject);
+    setDebouncedProject(nextProject);
     setActiveFileId(clonedFiles[0].id);
     setCursorPos(0);
     setActiveTab('VALIDATOR');
@@ -200,8 +322,131 @@ export default function App() {
     return trimmed.toLowerCase().endsWith('.gsc') ? trimmed : `${trimmed}.gsc`;
   };
 
+  const handleCompileBytecode = async () => {
+    const immediateBundle = bundleGscFiles(project.files, minify);
+    if (!immediateBundle.outputCode.trim()) {
+      setToast('Selecciona al menos un archivo para compilar.');
+      return;
+    }
+
+    const fileName = getCleanOutputFileName();
+    const subfolder = getPlutoniumSubfolder(project.gameMode);
+    const scriptPath = `${subfolder}/${fileName}`;
+    const headers: Record<string, string> = {};
+    for (const f of project.files) {
+      const clean = f.name.replace(/\\/g, '/');
+      headers[clean] = f.content;
+      headers[`${subfolder}/${clean}`] = f.content;
+    }
+
+    setIsCompiling(true);
+    setCompileError(null);
+    try {
+      const res = await fetch('/api/compile-gsc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scriptPath,
+          sourceCode: immediateBundle.outputCode,
+          isClient: fileName.toLowerCase().includes('.csc'),
+          headers,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        scriptPath?: string;
+        byteLength?: number;
+        bytecodeBase64?: string;
+        error?: string;
+      };
+
+      if (!res.ok || !data.ok || !data.bytecodeBase64) {
+        setCompiledBinary(null);
+        setCompileError(data.error || 'Error al compilar bytecode GSC_OBJ.');
+        setToast('Error de compilación T6. Revisa el detalle.');
+        return;
+      }
+
+      const bytes = base64ToBytes(data.bytecodeBase64);
+      setCompiledBinary({
+        bytes,
+        scriptPath: data.scriptPath || scriptPath,
+        byteLength: bytes.length,
+        sourceCharCount: immediateBundle.outputCode.length,
+      });
+      setToast(`Compilado GSC_OBJ OK (${(bytes.length / 1024).toFixed(1)} KB).`);
+    } catch {
+      setCompileError('No se pudo conectar con el compilador del servidor.');
+      setToast('Error al conectar con el compilador.');
+    } finally {
+      setIsCompiling(false);
+    }
+  };
+
+  const handleDownloadCompiledGsc = () => {
+    if (!compiledBinary) return;
+    const fileName = getCleanOutputFileName();
+    const copy = new Uint8Array(compiledBinary.bytes.length);
+    copy.set(compiledBinary.bytes);
+    const blob = new Blob([copy.buffer], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setToast(`Descargado binario compilado: ${fileName}`);
+  };
+
+  const handleExportCompiledFolder = async () => {
+    if (!compiledBinary) return;
+    const fileName = getCleanOutputFileName();
+    const picker = (window as unknown as {
+      showDirectoryPicker?: () => Promise<{
+        name: string;
+        getDirectoryHandle: (name: string, opts: { create: boolean }) => Promise<{
+          getDirectoryHandle: (name: string, opts: { create: boolean }) => Promise<{
+            getFileHandle: (name: string, opts: { create: boolean }) => Promise<{
+              createWritable: () => Promise<{
+                write: (data: ArrayBuffer | string) => Promise<void>;
+                close: () => Promise<void>;
+              }>;
+            }>;
+          }>;
+        }>;
+      }>;
+    }).showDirectoryPicker;
+
+    if (!picker) {
+      handleDownloadCompiledGsc();
+      return;
+    }
+
+    try {
+      const rootDir = await picker();
+      const scriptsDir = await rootDir.getDirectoryHandle('scripts', { create: true });
+      const modeDir = await scriptsDir.getDirectoryHandle(
+        project.gameMode === 'MULTIPLAYER' ? 'mp' : 'zm',
+        { create: true }
+      );
+      const fileHandle = await modeDir.getFileHandle(fileName, { create: true });
+      const writable = await fileHandle.createWritable();
+      const copy = new Uint8Array(compiledBinary.bytes.length);
+      copy.set(compiledBinary.bytes);
+      await writable.write(copy.buffer);
+      await writable.close();
+      setToast(`Binario guardado en ${rootDir.name}/${getPlutoniumSubfolder(project.gameMode)}/${fileName}`);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      handleDownloadCompiledGsc();
+    }
+  };
+
   const handleDownloadBundledGsc = () => {
-    if (!bundleResult.outputCode.trim()) {
+    const immediateBundle = bundleGscFiles(project.files, minify);
+    if (!immediateBundle.outputCode.trim()) {
       setToast('Selecciona al menos un archivo para exportar.');
       return;
     }
@@ -209,9 +454,9 @@ export default function App() {
     if (isProtectedT6BaseScript(fileName)) {
       setToast(`Advertencia: '${fileName}' sobrescribe un script base de BO2 (causa opcode 83 en T6Requiem).`);
     } else {
-      setToast(`Descargado ${fileName}`);
+      setToast(`Descargado fuente ${fileName}`);
     }
-    const blob = new Blob([bundleResult.outputCode], { type: 'text/plain;charset=utf-8' });
+    const blob = new Blob([immediateBundle.outputCode], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -223,12 +468,13 @@ export default function App() {
   };
 
   const handleDownloadGscAsm = () => {
-    if (!asmResult.asmCode.trim()) {
+    const immediateAsm = generateT6GscAsm(project.files, getCleanOutputFileName());
+    if (!immediateAsm.asmCode.trim()) {
       setToast('Selecciona al menos un archivo para generar .gscasm.');
       return;
     }
     const asmName = getCleanOutputFileName().replace(/\.gsc$/i, '.gscasm');
-    const blob = new Blob([asmResult.asmCode], { type: 'text/plain;charset=utf-8' });
+    const blob = new Blob([immediateAsm.asmCode], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -241,7 +487,8 @@ export default function App() {
   };
 
   const handleExportToFolder = async () => {
-    if (!bundleResult.outputCode.trim()) {
+    const immediateBundle = bundleGscFiles(project.files, minify);
+    if (!immediateBundle.outputCode.trim()) {
       setToast('Selecciona al menos un archivo para exportar.');
       return;
     }
@@ -267,30 +514,32 @@ export default function App() {
       const dirHandle = await picker();
       const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
       const writable = await fileHandle.createWritable();
-      await writable.write(bundleResult.outputCode);
+      await writable.write(immediateBundle.outputCode);
       await writable.close();
       setToast(`Guardado en ${dirHandle.name}/${fileName}`);
     } catch (err) {
-      // Fallback to direct browser download if user cancels or iframe restricts directory picker
       if (err instanceof DOMException && err.name === 'AbortError') return;
       handleDownloadBundledGsc();
     }
   };
 
   const handleDownloadModZip = () => {
-    if (!bundleResult.outputCode.trim()) {
+    const immediateBundle = bundleGscFiles(project.files, minify);
+    if (!immediateBundle.outputCode.trim()) {
       setToast('Selecciona al menos un archivo para empaquetar.');
       return;
     }
+    const immediateAsm = generateT6GscAsm(project.files, getCleanOutputFileName());
     const fileName = getCleanOutputFileName();
     const baseName = fileName.replace(/\.gsc$/i, '');
     const subfolder = getPlutoniumSubfolder(project.gameMode);
     const scriptPath = `${subfolder}/${fileName}`;
+    const isCompiled = Boolean(compiledBinary);
     const modJson = JSON.stringify(
       {
         name: project.name || baseName,
         author: 'T6 GSC Studio',
-        description: `Mod Menu T6 (${project.gameMode}) exportado para partidas privadas/locales.`,
+        description: `Mod Menu T6 (${project.gameMode}${isCompiled ? ' - GSC_OBJ compilado' : ''}) exportado para partidas privadas/locales.`,
         version: '1.0',
       },
       null,
@@ -300,16 +549,25 @@ export default function App() {
 # Compilar para T6Requiem 2.4.1 / T6 bytecode binario en Termux o Linux:
 gsc-tool -m comp -g t6 -s pc "${scriptPath}"
 `;
-    const readme = `MOD PACK T6 EXPORTADO POR T6 GSC STUDIO
+    const readme = isCompiled
+      ? `MOD PACK T6 COMPILADO - ${baseName}
+==========================================
+Binario GSC_OBJ v6 compilado con xensik/gsc-tool incluido en: ${scriptPath} (${compiledBinary!.byteLength} bytes)
+Codigo fuente de respaldo: source/${fileName}
+
+1) T6REQUIEM 2.4.1 (ANDROID):
+   Copia la carpeta '${subfolder}' dentro de t6r/data/ (sin usar fast_restart).
+
+2) PLUTONIUM T6 (PC):
+   Copia '${subfolder}' en %localappdata%\\Plutonium\\storage\\t6\\
+`
+      : `MOD PACK T6 EXPORTADO POR T6 GSC STUDIO
 ==========================================
 Script principal: ${scriptPath}
 
 1) PLUTONIUM T6 (PC - carga directa):
    Copia la carpeta '${subfolder}' en:
    %localappdata%\\Plutonium\\storage\\t6\\
-
-   O coloca esta carpeta dentro de:
-   %localappdata%\\Plutonium\\storage\\t6\\mods\\${baseName}\\
 
 2) T6REQUIEM 2.4.1 (ANDROID):
    T6Requiem requiere el .gsc compilado a bytecode T6 (no texto plano) para evitar 'opcode 83'.
@@ -320,14 +578,24 @@ Script principal: ${scriptPath}
    Inicia partida desde el menu principal (evita fast_restart).
 `;
 
-    const blob = createZipBlob([
-      { path: scriptPath, content: bundleResult.outputCode },
-      { path: `ir/${baseName}.gscasm`, content: asmResult.asmCode },
-      { path: 'mod.json', content: modJson },
-      { path: 'compilar_t6r.sh', content: compileScript },
-      { path: 'LEEME_INSTALACION.txt', content: readme },
-    ]);
+    const entries = isCompiled
+      ? [
+          { path: scriptPath, content: compiledBinary!.bytes },
+          { path: `source/${fileName}`, content: immediateBundle.outputCode },
+          { path: `ir/${baseName}.gscasm`, content: immediateAsm.asmCode },
+          { path: 'mod.json', content: modJson },
+          { path: 'compilar_t6r.sh', content: compileScript },
+          { path: 'LEEME_INSTALACION.txt', content: readme },
+        ]
+      : [
+          { path: scriptPath, content: immediateBundle.outputCode },
+          { path: `ir/${baseName}.gscasm`, content: immediateAsm.asmCode },
+          { path: 'mod.json', content: modJson },
+          { path: 'compilar_t6r.sh', content: compileScript },
+          { path: 'LEEME_INSTALACION.txt', content: readme },
+        ];
 
+    const blob = createZipBlob(entries);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -340,14 +608,18 @@ Script principal: ${scriptPath}
     if (isProtectedT6BaseScript(fileName)) {
       setToast(`Mod ZIP exportado (Aviso: renombra '${fileName}' antes de copiarlo a T6Requiem).`);
     } else {
-      setToast(`Paquete Mod T6 descargado: ${baseName}_T6_Mod.zip`);
+      setToast(
+        isCompiled
+          ? `Paquete ZIP compilado GSC_OBJ descargado: ${baseName}_T6_Mod.zip`
+          : `Paquete Mod T6 descargado: ${baseName}_T6_Mod.zip`
+      );
     }
   };
 
   const navItems: Array<{ id: WorkspaceTab; label: string }> = [
     { id: 'EDITOR', label: 'Editor' },
     { id: 'VALIDATOR', label: 'Validador' },
-    { id: 'BUNDLER', label: 'Empaquetar' },
+    { id: 'BUNDLER', label: 'Compilar / Empaquetar' },
     { id: 'CAMOS', label: 'Camos' },
     { id: 'TEMPLATES', label: 'Plantillas' },
     { id: 'ANDROID', label: 'Android APK' },
@@ -355,7 +627,6 @@ Script principal: ${scriptPath}
 
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0F17] text-[#E5E7EB]">
-      {/* Strict 3-zone Top Bar Contract */}
       <header className="flex items-center justify-between gap-8 px-6 py-3.5 bg-[#111827] border-b border-[#1F2937]">
         <a
           href="#top"
@@ -392,15 +663,17 @@ Script principal: ${scriptPath}
           <PWAInstallButton />
           <button
             type="button"
-            onClick={handleDownloadBundledGsc}
+            onClick={() => {
+              setActiveTab('BUNDLER');
+              if (compilerAvailable) void handleCompileBytecode();
+            }}
             className="px-4 py-2 text-xs font-medium text-[#0B0F17] bg-[#F97316] hover:bg-[#EA580C] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Exportar .gsc
+            {compilerAvailable ? 'Compilar .gsc' : 'Exportar .gsc'}
           </button>
         </div>
       </header>
 
-      {/* Main Workspace */}
       <main className="flex-1 w-full max-w-[1440px] mx-auto p-4 sm:p-6">
         {activeTab === 'EDITOR' && (
           <GscCodeEditor
@@ -418,9 +691,11 @@ Script principal: ${scriptPath}
             }}
             onAddFile={handleAddFile}
             onDeleteFile={handleDeleteFile}
-            onImportFile={handleImportFile}
+            onImportFile={(name, content, lineCount) => handleImportFile(name, content, lineCount)}
+            onImportBinary={handleImportBinary}
             onNotify={setToast}
             onChangeCode={handleChangeCode}
+            onCursorChange={setCursorPos}
             onApplySuggestion={handleApplySuggestion}
             onInsertOption={handleInsertOption}
             onOpenValidator={() => setActiveTab('VALIDATOR')}
@@ -433,7 +708,7 @@ Script principal: ${scriptPath}
             reportsByFile={reportsByFile}
             onJumpToIssue={handleJumpToIssue}
             onRevalidate={() => {
-              setProject((prev) => ({ ...prev }));
+              setDebouncedProject(project);
               setToast('Validación actualizada.');
             }}
           />
@@ -448,21 +723,38 @@ Script principal: ${scriptPath}
             outputName={outputName}
             bundleResult={bundleResult}
             asmResult={asmResult}
-            onChangeGameMode={(mode: T6GameMode) =>
-              setProject((prev) => ({ ...prev, gameMode: mode }))
-            }
+            compilerAvailable={compilerAvailable}
+            compilerEngine={compilerEngine}
+            isCompiling={isCompiling}
+            compiledBinary={compiledBinary}
+            compileError={compileError}
+            onChangeGameMode={(mode: T6GameMode) => {
+              setCompiledBinary(null);
+              setProject((prev) => ({ ...prev, gameMode: mode }));
+            }}
             onChangeClientTarget={setClientTarget}
-            onToggleIncludeFile={(fileId) =>
+            onToggleIncludeFile={(fileId) => {
+              setCompiledBinary(null);
               setProject((prev) => ({
                 ...prev,
                 files: prev.files.map((f) =>
                   f.id === fileId ? { ...f, includeInBundle: !f.includeInBundle } : f
                 ),
-              }))
-            }
-            onToggleMinify={setMinify}
-            onChangeOutputName={setOutputName}
-            onExportFolder={handleExportToFolder}
+              }));
+            }}
+            onToggleMinify={(next) => {
+              setCompiledBinary(null);
+              setMinify(next);
+            }}
+            onChangeOutputName={(name) => {
+              setCompiledBinary(null);
+              setOutputName(name);
+            }}
+            onImportQuickFile={(name, content) => handleImportFile(name, content)}
+            onCompileBytecode={() => void handleCompileBytecode()}
+            onDownloadCompiledGsc={handleDownloadCompiledGsc}
+            onExportCompiledFolder={() => void handleExportCompiledFolder()}
+            onExportFolder={() => void handleExportToFolder()}
             onDownloadFile={handleDownloadBundledGsc}
             onDownloadAsm={handleDownloadGscAsm}
             onDownloadModZip={handleDownloadModZip}
@@ -481,14 +773,12 @@ Script principal: ${scriptPath}
         {activeTab === 'ANDROID' && <AndroidGitHubPanel />}
       </main>
 
-      {/* Offline indicator (solo visible sin conexión) */}
       {!isOnline && (
         <div className="fixed bottom-5 left-5 z-50 px-3.5 py-2 bg-[#111827] border border-[#F59E0B] rounded-md text-xs text-[#FCD34D] shadow-lg">
           Modo sin Internet — Trabajando con caché offline local
         </div>
       )}
 
-      {/* Transient feedback banner */}
       {toast && (
         <div className="fixed bottom-5 right-5 z-50 px-4 py-2.5 bg-[#111827] border border-[#374151] rounded-md text-xs text-[#F9FAFB] shadow-lg">
           {toast}

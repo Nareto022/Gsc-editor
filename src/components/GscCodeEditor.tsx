@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useEffect, useState } from 'react';
-import { Plus, Upload, Wand2, X, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { Plus, Upload, Wand2, X, AlertCircle, CheckCircle2, Zap } from 'lucide-react';
 import { tokenizeGsc, type GscTokenType } from '../engine/gsc/lexer';
 import { inspectT6BinaryGsc } from '../engine/gsc/gscObj';
 import { isKnownT6Function } from '../engine/gsc/t6Registry';
@@ -25,14 +25,21 @@ interface GscCodeEditorProps {
   onSelectFile: (id: string) => void;
   onAddFile: (name: string) => void;
   onDeleteFile: (id: string) => void;
-  onImportFile: (name: string, content: string) => void;
+  onImportFile: (name: string, content: string, lineCount?: number) => void;
+  onImportBinary?: (name: string, bytes: Uint8Array, summaryText: string) => void;
   onNotify?: (message: string) => void;
   onChangeCode: (content: string, cursor: number) => void;
+  onCursorChange?: (cursor: number) => void;
   onApplySuggestion: (suggestion: AutocompleteSuggestion) => void;
   onInsertOption: (addLine: string, fnBody: string) => void;
   onOpenValidator: () => void;
   onConsumeScroll: () => void;
 }
+
+const LARGE_FILE_CHAR_THRESHOLD = 75_000;
+const LARGE_FILE_LINE_THRESHOLD = 2_500;
+const LINE_HEIGHT_PX = 20;
+const VISIBLE_GUTTER_ROWS = 48;
 
 function getTokenColorClass(type: GscTokenType, nextType?: GscTokenType, lexeme?: string): string {
   switch (type) {
@@ -63,6 +70,15 @@ function getTokenColorClass(type: GscTokenType, nextType?: GscTokenType, lexeme?
   }
 }
 
+function countLinesFast(src: string): number {
+  if (!src) return 1;
+  let count = 1;
+  for (let i = 0; i < src.length; i++) {
+    if (src.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
 export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
   files,
   activeFile,
@@ -75,8 +91,10 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
   onAddFile,
   onDeleteFile,
   onImportFile,
+  onImportBinary,
   onNotify,
   onChangeCode,
+  onCursorChange,
   onApplySuggestion,
   onInsertOption,
   onOpenValidator,
@@ -89,6 +107,7 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
 
   const [showNewModal, setShowNewModal] = useState(false);
   const [newFileName, setNewFileName] = useState('helpers.gsc');
+  const [scrollTop, setScrollTop] = useState(0);
 
   const [showOptionModal, setShowOptionModal] = useState(false);
   const [optMenuId, setOptMenuId] = useState('Principal');
@@ -97,7 +116,10 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
   const [optKind, setOptKind] = useState<T6OptionKind>('TOGGLE');
   const [optExtra, setOptExtra] = useState('');
 
-  const lines = useMemo(() => activeFile.content.split('\n'), [activeFile.content]);
+  const lineCount = useMemo(() => countLinesFast(activeFile.content), [activeFile.content]);
+  const isLargeFile =
+    activeFile.content.length > LARGE_FILE_CHAR_THRESHOLD || lineCount > LARGE_FILE_LINE_THRESHOLD;
+
   const activeReport = reportsByFile[activeFile.name];
   const errorLineSet = useMemo(() => {
     const s = new Set<number>();
@@ -124,8 +146,9 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
     [reportsByFile]
   );
 
-  // Build highlighted segments preserving exact characters 1:1
+  // Build highlighted segments in O(N) only for normal-sized files
   const highlightedNodes = useMemo(() => {
+    if (isLargeFile) return null;
     const src = activeFile.content;
     if (!src) return [<span key="empty"> </span>];
 
@@ -140,8 +163,12 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
         nodes.push(src.slice(lastIdx, tk.startOffset));
       }
       if (tk.endOffset > tk.startOffset) {
-        const nextSignificant = tokens.slice(i + 1).find((t) => t.type !== 'NEWLINE');
-        const cls = getTokenColorClass(tk.type, nextSignificant?.type, tk.lexeme);
+        let j = i + 1;
+        while (j < tokens.length && tokens[j].type === 'NEWLINE') {
+          j++;
+        }
+        const nextType = j < tokens.length ? tokens[j].type : undefined;
+        const cls = getTokenColorClass(tk.type, nextType, tk.lexeme);
         nodes.push(
           <span key={`${tk.startOffset}-${i}`} className={cls}>
             {src.slice(tk.startOffset, tk.endOffset)}
@@ -153,17 +180,31 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
     if (lastIdx < src.length) {
       nodes.push(src.slice(lastIdx));
     }
-    // Trailing newline ensures last empty line matches textarea height
     if (src.endsWith('\n')) {
       nodes.push('\n ');
     }
     return nodes;
-  }, [activeFile.content]);
+  }, [activeFile.content, isLargeFile]);
+
+  // Virtualized gutter window so 30,000+ lines never freeze the DOM
+  const firstVisibleLine = Math.max(1, Math.floor(scrollTop / LINE_HEIGHT_PX) - 4);
+  const lastVisibleLine = Math.min(lineCount, firstVisibleLine + VISIBLE_GUTTER_ROWS);
+  const topSpacerPx = (firstVisibleLine - 1) * LINE_HEIGHT_PX;
+  const bottomSpacerPx = Math.max(0, (lineCount - lastVisibleLine) * LINE_HEIGHT_PX);
+
+  const visibleGutterLines = useMemo(() => {
+    const items: number[] = [];
+    for (let ln = firstVisibleLine; ln <= lastVisibleLine; ln++) {
+      items.push(ln);
+    }
+    return items;
+  }, [firstVisibleLine, lastVisibleLine]);
 
   useEffect(() => {
     if (scrollToLine !== null && textareaRef.current) {
-      const targetY = Math.max(0, (scrollToLine - 4) * 20);
+      const targetY = Math.max(0, (scrollToLine - 4) * LINE_HEIGHT_PX);
       textareaRef.current.scrollTop = targetY;
+      setScrollTop(targetY);
       if (highlightRef.current) highlightRef.current.scrollTop = targetY;
       if (gutterRef.current) gutterRef.current.scrollTop = targetY;
       textareaRef.current.focus();
@@ -174,6 +215,7 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
   const syncScroll = () => {
     const ta = textareaRef.current;
     if (!ta) return;
+    setScrollTop(ta.scrollTop);
     if (highlightRef.current) {
       highlightRef.current.scrollTop = ta.scrollTop;
       highlightRef.current.scrollLeft = ta.scrollLeft;
@@ -208,12 +250,17 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
       const inspection = inspectT6BinaryGsc(bytes, file.name);
 
       if (inspection.isCompiledBinary) {
-        onNotify?.(inspection.summaryText);
+        if (onImportBinary) {
+          onImportBinary(file.name, bytes, inspection.summaryText);
+        } else {
+          onNotify?.(inspection.summaryText);
+        }
         return;
       }
 
       const decoded = new TextDecoder('utf-8').decode(bytes);
-      onImportFile(file.name, decoded);
+      const linesTotal = countLinesFast(decoded);
+      onImportFile(file.name, decoded, linesTotal);
     } catch {
       onNotify?.(`No se pudo leer el archivo '${file.name}'.`);
     }
@@ -224,8 +271,8 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
   return (
     <div className="flex flex-col h-full min-h-[600px] bg-[#0B0F17] border border-[#1F2937] rounded-lg overflow-hidden">
       {/* File tabs + actions */}
-      <div className="flex items-center justify-between gap-4 px-3 py-2 bg-[#111827] border-b border-[#1F2937]">
-        <div className="flex items-center gap-1.5 overflow-x-auto">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 bg-[#111827] border-b border-[#1F2937]">
+        <div className="flex items-center gap-1.5 overflow-x-auto max-w-full">
           {files.map((file) => {
             const isSelected = file.id === activeFile.id;
             const errCount = reportsByFile[file.name]?.errorCount ?? 0;
@@ -269,7 +316,7 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".gsc,.gscbin,.txt"
+            accept=".gsc,.txt,.gscbin,.gsh"
             onChange={handleImportChange}
             className="hidden"
           />
@@ -284,10 +331,11 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Importa scripts grandes (.txt o .gsc) directo sin copiar y pegar"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] border border-[#38BDF8]/40 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Upload className="w-3.5 h-3.5" />
-            Importar
+            <Upload className="w-3.5 h-3.5 text-[#38BDF8]" />
+            Importar .gsc / .txt
           </button>
           <button
             type="button"
@@ -300,32 +348,41 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
         </div>
       </div>
 
-      {/* Diagnostic summary strip + destination folder */}
-      <div className="flex items-center justify-between gap-4 px-4 py-2 bg-[#0F141F] border-b border-[#1F2937] text-xs">
-        <button
-          type="button"
-          onClick={onOpenValidator}
-          className="flex items-center gap-2 text-left hover:underline cursor-pointer"
-        >
-          {totalErrors > 0 ? (
-            <>
-              <AlertCircle className="w-4 h-4 text-[#DC2626] shrink-0" />
-              <span className="text-[#F87171] font-medium tabular-nums">
-                {totalErrors} errores · {totalWarnings} avisos (ver diagnóstico)
-              </span>
-            </>
-          ) : (
-            <>
-              <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
-              <span className="text-[#4ADE80] font-medium tabular-nums">
-                Sintaxis válida · {totalWarnings} avisos
-              </span>
-            </>
+      {/* Diagnostic summary strip + large-file badge */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 bg-[#0F141F] border-b border-[#1F2937] text-xs">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onOpenValidator}
+            className="flex items-center gap-2 text-left hover:underline cursor-pointer"
+          >
+            {totalErrors > 0 ? (
+              <>
+                <AlertCircle className="w-4 h-4 text-[#DC2626] shrink-0" />
+                <span className="text-[#F87171] font-medium tabular-nums">
+                  {totalErrors} errores · {totalWarnings} avisos (ver diagnóstico)
+                </span>
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
+                <span className="text-[#4ADE80] font-medium tabular-nums">
+                  Sintaxis válida · {totalWarnings} avisos
+                </span>
+              </>
+            )}
+          </button>
+
+          {isLargeFile && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#0284C7]/15 border border-[#38BDF8]/40 text-[#7DD3FC] rounded text-[11px] font-medium">
+              <Zap className="w-3 h-3" />
+              Modo archivo grande activo (anti-cuelgue)
+            </span>
           )}
-        </button>
+        </div>
 
         <div className="flex items-center gap-2 text-[#9CA3AF] font-mono tabular-nums">
-          <span>{lines.length} líneas</span>
+          <span>{lineCount.toLocaleString()} líneas</span>
           <span aria-hidden="true">·</span>
           <span>Plutonium {getPlutoniumSubfolder(gameMode)}</span>
         </div>
@@ -361,14 +418,14 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
         ))}
       </div>
 
-      {/* Synchronized gutter + code overlay */}
+      {/* Virtualized gutter + code editor */}
       <div className="relative flex flex-1 min-h-[420px] bg-[#080B11] overflow-hidden">
         <div
           ref={gutterRef}
-          className="w-12 py-3 pr-2.5 bg-[#0B0F17] border-r border-[#1F2937] text-right font-mono text-[13px] leading-[20px] select-none overflow-hidden shrink-0"
+          className="w-14 py-3 pr-2.5 bg-[#0B0F17] border-r border-[#1F2937] text-right font-mono text-[13px] leading-[20px] select-none overflow-hidden shrink-0"
         >
-          {lines.map((_, idx) => {
-            const lineNum = idx + 1;
+          {topSpacerPx > 0 && <div style={{ height: topSpacerPx }} />}
+          {visibleGutterLines.map((lineNum) => {
             const hasErr = errorLineSet.has(lineNum);
             const hasWarn = !hasErr && warningLineSet.has(lineNum);
             return (
@@ -386,16 +443,19 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
               </div>
             );
           })}
+          {bottomSpacerPx > 0 && <div style={{ height: bottomSpacerPx }} />}
         </div>
 
         <div className="relative flex-1 overflow-hidden">
-          <pre
-            ref={highlightRef}
-            aria-hidden="true"
-            className="gsc-code absolute inset-0 m-0 p-3 font-mono text-[13px] leading-[20px] whitespace-pre overflow-hidden pointer-events-none"
-          >
-            {highlightedNodes}
-          </pre>
+          {!isLargeFile && (
+            <pre
+              ref={highlightRef}
+              aria-hidden="true"
+              className="gsc-code absolute inset-0 m-0 p-3 font-mono text-[13px] leading-[20px] whitespace-pre overflow-hidden pointer-events-none"
+            >
+              {highlightedNodes}
+            </pre>
+          )}
 
           <textarea
             ref={textareaRef}
@@ -406,17 +466,17 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
             autoCorrect="off"
             onScroll={syncScroll}
             onClick={(e) => {
-              const target = e.currentTarget;
-              onChangeCode(target.value, target.selectionStart);
+              onCursorChange?.(e.currentTarget.selectionStart);
             }}
             onKeyUp={(e) => {
-              const target = e.currentTarget;
-              onChangeCode(target.value, target.selectionStart);
+              onCursorChange?.(e.currentTarget.selectionStart);
             }}
             onChange={(e) => {
               onChangeCode(e.target.value, e.target.selectionStart);
             }}
-            className="gsc-code relative z-10 w-full h-full p-3 bg-transparent text-transparent caret-[#F97316] font-mono text-[13px] leading-[20px] whitespace-pre resize-none focus:outline-none overflow-auto"
+            className={`gsc-code relative z-10 w-full h-full p-3 bg-transparent ${
+              isLargeFile ? 'text-[#E5E7EB]' : 'text-transparent'
+            } caret-[#F97316] font-mono text-[13px] leading-[20px] whitespace-pre resize-none focus:outline-none overflow-auto`}
           />
         </div>
       </div>

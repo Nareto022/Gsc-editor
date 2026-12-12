@@ -1,14 +1,35 @@
 import React from 'react';
-import { Download, FolderOutput, Copy, Check, AlertTriangle, Archive, FileCode2 } from 'lucide-react';
+import {
+  Download,
+  FolderOutput,
+  Copy,
+  Check,
+  AlertTriangle,
+  Archive,
+  FileCode2,
+  Cpu,
+  Upload,
+  Loader2,
+  CheckCircle2,
+  XCircle,
+} from 'lucide-react';
 import type { GscBundleResult } from '../engine/gsc/bundler';
 import type { GscAsmResult } from '../engine/gsc/asm';
 import { isProtectedT6BaseScript } from '../engine/gsc/t6Registry';
 import {
   getClientScriptFolder,
+  getPlutoniumSubfolder,
   type GscFile,
   type T6ClientTarget,
   type T6GameMode,
 } from '../engine/gsc/templates';
+
+export interface CompiledBytecodeState {
+  bytes: Uint8Array;
+  scriptPath: string;
+  byteLength: number;
+  sourceCharCount: number;
+}
 
 interface BundlerPanelProps {
   files: GscFile[];
@@ -18,15 +39,39 @@ interface BundlerPanelProps {
   outputName: string;
   bundleResult: GscBundleResult;
   asmResult: GscAsmResult;
+  compilerAvailable: boolean;
+  compilerEngine: string;
+  isCompiling: boolean;
+  compiledBinary: CompiledBytecodeState | null;
+  compileError: string | null;
   onChangeGameMode: (mode: T6GameMode) => void;
   onChangeClientTarget: (client: T6ClientTarget) => void;
   onToggleIncludeFile: (fileId: string) => void;
   onToggleMinify: (minify: boolean) => void;
   onChangeOutputName: (name: string) => void;
+  onImportQuickFile: (fileName: string, content: string) => void;
+  onCompileBytecode: () => void;
+  onDownloadCompiledGsc: () => void;
+  onExportCompiledFolder: () => void;
   onExportFolder: () => void;
   onDownloadFile: () => void;
   onDownloadAsm: () => void;
   onDownloadModZip: () => void;
+}
+
+const MAX_PREVIEW_LINES = 1200;
+
+function slicePreviewText(text: string): { shown: string; totalLines: number; truncated: boolean } {
+  if (!text) return { shown: '', totalLines: 1, truncated: false };
+  const lines = text.split('\n');
+  if (lines.length <= MAX_PREVIEW_LINES) {
+    return { shown: text, totalLines: lines.length, truncated: false };
+  }
+  return {
+    shown: lines.slice(0, MAX_PREVIEW_LINES).join('\n'),
+    totalLines: lines.length,
+    truncated: true,
+  };
 }
 
 export const BundlerPanel: React.FC<BundlerPanelProps> = ({
@@ -37,11 +82,20 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
   outputName,
   bundleResult,
   asmResult,
+  compilerAvailable,
+  compilerEngine,
+  isCompiling,
+  compiledBinary,
+  compileError,
   onChangeGameMode,
   onChangeClientTarget,
   onToggleIncludeFile,
   onToggleMinify,
   onChangeOutputName,
+  onImportQuickFile,
+  onCompileBytecode,
+  onDownloadCompiledGsc,
+  onExportCompiledFolder,
   onExportFolder,
   onDownloadFile,
   onDownloadAsm,
@@ -50,21 +104,24 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
   const [copied, setCopied] = React.useState(false);
   const [copiedCmd, setCopiedCmd] = React.useState(false);
   const [previewMode, setPreviewMode] = React.useState<'GSC' | 'GSCASM'>('GSC');
+  const quickFileInputRef = React.useRef<HTMLInputElement>(null);
 
   const normalizedOutputName = (outputName.trim() || 'main.gsc').toLowerCase().endsWith('.gsc')
     ? outputName.trim() || 'main.gsc'
     : `${outputName.trim()}.gsc`;
   const asmOutputName = normalizedOutputName.replace(/\.gsc$/i, '.gscasm');
   const isProtectedOutput = isProtectedT6BaseScript(normalizedOutputName);
-  const termuxCompileCmd = `gsc-tool -m comp -g t6 -s pc ${normalizedOutputName}`;
+  const subfolder = getPlutoniumSubfolder(gameMode);
+  const termuxCompileCmd = `gsc-tool -m comp -g t6 -s pc ${subfolder}/${normalizedOutputName}`;
 
-  const previewContent =
+  const fullPreviewContent =
     previewMode === 'GSCASM'
       ? asmResult.asmCode
       : bundleResult.outputCode || '// Selecciona al menos un archivo para empaquetar.';
+  const previewMeta = React.useMemo(() => slicePreviewText(fullPreviewContent), [fullPreviewContent]);
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(previewContent);
+    await navigator.clipboard.writeText(fullPreviewContent);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -75,15 +132,122 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
     setTimeout(() => setCopiedCmd(false), 1800);
   };
 
+  const handleQuickTxtImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = await file.text();
+    onImportQuickFile(file.name, text);
+  };
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       {/* Left configuration */}
       <div className="lg:col-span-5 space-y-5">
-        <div>
-          <h2 className="text-xl font-semibold text-[#F9FAFB]">Empaquetador y Exportación</h2>
-          <p className="text-xs text-[#9CA3AF] mt-1">
-            Une tu base de menú, HUD y opciones en un único .gsc o genera su IR .gscasm compatible con gsc-tool.
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-semibold text-[#F9FAFB]">Compilador y Empaquetador T6</h2>
+            <p className="text-xs text-[#9CA3AF] mt-1">
+              Compila directo a bytecode <code className="text-[#E5E7EB]">GSC_OBJ</code> para T6Requiem o exporta tu menú para Plutonium.
+            </p>
+          </div>
+          <div>
+            <input
+              ref={quickFileInputRef}
+              type="file"
+              accept=".txt,.gsc,.gsh"
+              onChange={handleQuickTxtImport}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => quickFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] border border-[#38BDF8]/40 rounded-md transition-colors cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5 text-[#38BDF8]" />
+              Cargar .txt / .gsc
+            </button>
+          </div>
+        </div>
+
+        {/* Integrated Native xensik/gsc-tool Compiler Card */}
+        <div className="p-4 bg-[#111827] border border-[#38BDF8]/35 rounded-lg space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#F9FAFB]">
+              <Cpu className="w-4 h-4 text-[#38BDF8]" />
+              <span>Compilador Integrado (xensik/gsc-tool)</span>
+            </div>
+            <span
+              className={`px-2 py-0.5 text-[11px] font-mono rounded ${
+                compilerAvailable
+                  ? 'bg-[#16A34A]/20 text-[#4ADE80] border border-[#16A34A]/40'
+                  : 'bg-[#F59E0B]/20 text-[#FCD34D] border border-[#F59E0B]/40'
+              }`}
+            >
+              {compilerAvailable ? 'Activo' : 'Solo texto'}
+            </span>
+          </div>
+
+          <p className="text-xs text-[#9CA3AF] leading-relaxed">
+            {compilerAvailable
+              ? `Motor ${compilerEngine} listo. Convierte códigos grandes (como Jiggy Mod Menu en .txt o .gsc) a binario GSC_OBJ v6 sin usar Termux.`
+              : 'El binario del compilador no está disponible en este entorno; puedes exportar el paquete y compilar con gsc-tool o desde el APK Android.'}
           </p>
+
+          <button
+            type="button"
+            disabled={!compilerAvailable || isCompiling || !bundleResult.outputCode.trim()}
+            onClick={onCompileBytecode}
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#0B0F17] bg-[#38BDF8] hover:bg-[#0EA5E9] disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
+          >
+            {isCompiling ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Compilando a bytecode GSC_OBJ...
+              </>
+            ) : (
+              <>
+                <Cpu className="w-4 h-4" />
+                Compilar a .gsc (GSC_OBJ v6)
+              </>
+            )}
+          </button>
+
+          {compileError && (
+            <div className="flex items-start gap-2 p-3 bg-[#DC2626]/10 border border-[#DC2626]/40 rounded-md text-xs text-[#FCA5A5]">
+              <XCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+              <div className="font-mono break-words whitespace-pre-wrap">{compileError}</div>
+            </div>
+          )}
+
+          {compiledBinary && (
+            <div className="p-3 bg-[#16A34A]/10 border border-[#16A34A]/40 rounded-md space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-medium text-[#4ADE80]">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>
+                  Bytecode compilado ({(compiledBinary.byteLength / 1024).toFixed(1)} KB) · {compiledBinary.scriptPath}
+                </span>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <button
+                  type="button"
+                  onClick={onDownloadCompiledGsc}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0B0F17] bg-[#4ADE80] hover:bg-[#22C55E] rounded-md transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Descargar .gsc compilado
+                </button>
+                <button
+                  type="button"
+                  onClick={onExportCompiledFolder}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] rounded-md transition-colors cursor-pointer"
+                >
+                  <FolderOutput className="w-3.5 h-3.5" />
+                  Guardar en t6r/data
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Client & Mode selector */}
@@ -154,7 +318,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
                   <span>{file.name}</span>
                 </span>
                 <span className="text-[#9CA3AF]">
-                  {file.isEntryPoint ? 'Principal' : `${file.content.length} B`}
+                  {file.isEntryPoint ? 'Principal' : `${(file.content.length / 1024).toFixed(1)} KB`}
                 </span>
               </label>
             ))}
@@ -215,7 +379,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
               className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] rounded-md transition-colors whitespace-nowrap cursor-pointer"
             >
               <FolderOutput className="w-4 h-4" />
-              Guardar en carpeta
+              Guardar fuente en carpeta
             </button>
             <button
               type="button"
@@ -223,7 +387,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
               className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-[#0B0F17] bg-[#F97316] hover:bg-[#EA580C] rounded-md transition-colors whitespace-nowrap cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              Descargar .gsc
+              Descargar .gsc fuente
             </button>
           </div>
 
@@ -242,7 +406,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
               className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-[#0B0F17] bg-[#38BDF8] hover:bg-[#0EA5E9] rounded-md transition-colors whitespace-nowrap cursor-pointer"
             >
               <Archive className="w-4 h-4" />
-              Mod T6 (.zip)
+              {compiledBinary ? 'Mod ZIP (compilado)' : 'Mod T6 (.zip)'}
             </button>
           </div>
 
@@ -259,8 +423,8 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
                 </div>
                 <p className="text-[#9CA3AF] leading-relaxed">
                   T6Requiem lee bytecode compilado (no texto plano) y no admite{' '}
-                  <code className="text-[#E5E7EB]">fast_restart</code> tras inyectar scripts. Compila este archivo en Termux con{' '}
-                  <code className="text-[#E5E7EB]">gsc-tool</code> antes de copiarlo y reinicia la partida desde el menú principal:
+                  <code className="text-[#E5E7EB]">fast_restart</code> tras inyectar scripts. Usa el botón{' '}
+                  <strong className="text-[#38BDF8]">Compilar a .gsc (GSC_OBJ v6)</strong> arriba, o en Termux:
                 </p>
                 <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#111827] border border-[#374151] rounded font-mono text-[11px] text-[#38BDF8]">
                   <span className="truncate">{termuxCompileCmd}</span>
@@ -321,8 +485,15 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
             {copied ? 'Copiado' : 'Copiar código'}
           </button>
         </div>
+
+        {previewMeta.truncated && (
+          <div className="px-4 py-2 bg-[#0F141F] border-b border-[#1F2937] text-xs text-[#7DD3FC]">
+            Mostrando las primeras {MAX_PREVIEW_LINES.toLocaleString()} de {previewMeta.totalLines.toLocaleString()} líneas para evitar bloqueos. La compilación y exportación procesan el archivo completo.
+          </div>
+        )}
+
         <pre className="p-4 h-[520px] overflow-auto bg-[#080B11] text-xs font-mono leading-[19px] text-[#E5E7EB] whitespace-pre">
-          {previewContent}
+          {previewMeta.shown}
         </pre>
       </div>
     </div>

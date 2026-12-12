@@ -264,4 +264,23 @@ class GscEngineTest {
         assertEquals(iwi.bytes.size, info.totalExpectedBytes)
         assertEquals("camo_afterlife_col.iwi", iwi.fileName)
     }
+
+    @Test
+    fun `pack multi-archivo Cyborg genera capas exactas BO2 con rotacion 90 grados`() {
+        val cyborg = com.t6gsc.studio.engine.camo.T6CamoCatalog.slots.first { it.id == "cyborg" }
+        val raw = T6IwiEncoder.generateProceduralArgb("cyber_circuit", 64)
+        val adj = CamoAdjustments(
+            resolution = 64,
+            rotationDeg = 90,
+            tileRepeat = 2,
+            animationStyle = com.t6gsc.studio.engine.camo.AnimationStyle.MOVING_ARTWORK
+        )
+        val processed = T6IwiEncoder.processCamoArgb(raw, 64, 64, adj)
+        val pack = T6IwiEncoder.buildCamoPackFiles(cyborg, processed, 64, adj)
+
+        assertEquals(cyborg.packFiles.size, pack.size)
+        assertTrue(pack.any { it.fileName == "~-gcamo_cybertron_col.iwi" })
+        assertTrue(pack.any { it.fileName == "camo_cybertron_heat.iwi" })
+        assertTrue(pack.all { T6IwiEncoder.inspectIwiHeader(it.bytes).valid })
+    }
 }

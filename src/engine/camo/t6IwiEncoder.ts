@@ -1,13 +1,22 @@
-import type { CamoCategory, IwiPixelFormat } from './t6CamoCatalog';
+import type {
+  AnimationStyle,
+  CamoCategory,
+  CamoPackFileSpec,
+  IwiPixelFormat,
+  T6CamoSlot,
+} from './t6CamoCatalog';
 
 export type CamoResolution = 256 | 512 | 1024;
 export type TileRepeat = 1 | 2 | 3 | 4;
+export type ArtworkRotation = 0 | 90 | 180 | 270;
 
 export interface CamoAdjustments {
   mode: CamoCategory;
+  animationStyle: AnimationStyle;
   resolution: CamoResolution;
   format: IwiPixelFormat;
   tileRepeat: TileRepeat;
+  rotationDeg: ArtworkRotation;
   brightness: number; // -100..100
   contrast: number; // -100..100
   saturation: number; // -100..100
@@ -20,6 +29,7 @@ export interface CamoAdjustments {
 export interface IwiBuildResult {
   bytes: Uint8Array;
   fileName: string;
+  role: string;
   width: number;
   height: number;
   format: IwiPixelFormat;
@@ -64,7 +74,7 @@ function parseHexRgb(hex: string): [number, number, number] {
  */
 export function generateProceduralRgba(
   recipeId: string,
-  size: CamoResolution
+  size: CamoResolution | number
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(size * size * 4);
   const inv = 1 / size;
@@ -78,7 +88,7 @@ export function generateProceduralRgba(
       let r = 16;
       let g = 20;
       let b = 28;
-      let a = 255;
+      const a = 255;
 
       if (recipeId === 'plasma_115') {
         const w1 = Math.sin((nx * 6 + ny * 3) * Math.PI * 2);
@@ -105,7 +115,7 @@ export function generateProceduralRgba(
         const cellY = Math.floor(ny * 16);
         const diag = Math.abs(gx - gy);
         const border = gx < 0.08 || gy < 0.08 ? 1 : 0;
-        const trace = diag < 0.09 && ((cellX + cellY) % 2 === 0) ? 1 : 0;
+        const trace = diag < 0.09 && (cellX + cellY) % 2 === 0 ? 1 : 0;
         const node = Math.hypot(gx - 0.5, gy - 0.5) < 0.14 && (cellX * 3 + cellY) % 3 === 0 ? 1 : 0;
         const energy = Math.max(border * 0.72, trace, node);
         r = clampByte(18 + energy * 237);
@@ -133,7 +143,7 @@ export function generateProceduralRgba(
         const hx = (sx + (row % 2) * 0.5) % 1;
         const hy = sy % 1;
         const d = Math.hypot(hx - 0.5, hy - 0.5);
-        const weave = d < 0.36 ? 0.42 + (hx * 0.25) : 0.16;
+        const weave = d < 0.36 ? 0.42 + hx * 0.25 : 0.16;
         const v = clampByte(weave * 180);
         r = v;
         g = clampByte(v * 1.05);
@@ -150,18 +160,102 @@ export function generateProceduralRgba(
   return out;
 }
 
+export function resizeRgba(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number
+): Uint8ClampedArray {
+  if (srcW === dstW && srcH === dstH) {
+    return new Uint8ClampedArray(src);
+  }
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  for (let y = 0; y < dstH; y++) {
+    const fy = ((y + 0.5) * srcH) / dstH - 0.5;
+    const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(fy)));
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const wy = Math.max(0, Math.min(1, fy - y0));
+
+    for (let x = 0; x < dstW; x++) {
+      const fx = ((x + 0.5) * srcW) / dstW - 0.5;
+      const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(fx)));
+      const x1 = Math.min(srcW - 1, x0 + 1);
+      const wx = Math.max(0, Math.min(1, fx - x0));
+
+      const i00 = (y0 * srcW + x0) * 4;
+      const i10 = (y0 * srcW + x1) * 4;
+      const i01 = (y1 * srcW + x0) * 4;
+      const i11 = (y1 * srcW + x1) * 4;
+      const di = (y * dstW + x) * 4;
+
+      const w00 = (1 - wx) * (1 - wy);
+      const w10 = wx * (1 - wy);
+      const w01 = (1 - wx) * wy;
+      const w11 = wx * wy;
+
+      for (let c = 0; c < 4; c++) {
+        out[di + c] = clampByte(
+          src[i00 + c] * w00 +
+            src[i10 + c] * w10 +
+            src[i01 + c] * w01 +
+            src[i11 + c] * w11
+        );
+      }
+    }
+  }
+  return out;
+}
+
 /**
- * Aplica repetición en mosaico, brillo, contraste, saturación, tinte y alfa glow
- * sobre un búfer RGBA fuente (ya reescalado a size x size o arbitrario).
+ * Transforma una textura aplicando densidad (1x..4x) y rotación (0°, 90°, 180°, 270°)
+ * igual que el flujo de Plutonium Camos.
+ */
+export function transformDensityAndRotation(
+  src: Uint8ClampedArray,
+  width: number,
+  height: number,
+  density: TileRepeat,
+  angle: ArtworkRotation
+): Uint8ClampedArray {
+  if (density === 1 && angle === 0) {
+    return src;
+  }
+  const out = new Uint8ClampedArray(src.length);
+  const wrap = (v: number, m: number) => ((v % m) + m) % m;
+
+  for (let y = 0; y < height; y++) {
+    const cy = y / height - 0.5;
+    for (let x = 0; x < width; x++) {
+      const cx = x / width - 0.5;
+      const rx = angle === 90 ? -cy : angle === 180 ? -cx : angle === 270 ? cy : cx;
+      const ry = angle === 90 ? cx : angle === 180 ? -cy : angle === 270 ? -cx : cy;
+      const sx = wrap(Math.floor((rx * density + 0.5) * width), width);
+      const sy = wrap(Math.floor((ry * density + 0.5) * height), height);
+      const si = (sy * width + sx) * 4;
+      const di = (y * width + x) * 4;
+      out[di] = src[si];
+      out[di + 1] = src[si + 1];
+      out[di + 2] = src[si + 2];
+      out[di + 3] = src[si + 3];
+    }
+  }
+  return out;
+}
+
+/**
+ * Aplica repetición en mosaico (1x..4x), rotación (0/90/180/270°), brillo, contraste,
+ * saturación, tinte y alfa glow sobre el búfer RGBA origen.
  */
 export function processCamoPixels(
   srcRgba: Uint8ClampedArray,
   srcWidth: number,
   srcHeight: number,
-  adj: CamoAdjustments
+  adj: CamoAdjustments,
+  dstWidth = adj.resolution,
+  dstHeight = adj.resolution
 ): Uint8ClampedArray {
-  const size = adj.resolution;
-  const out = new Uint8ClampedArray(size * size * 4);
+  const out = new Uint8ClampedArray(dstWidth * dstHeight * 4);
 
   const contrastFactor = (259 * (adj.contrast + 255)) / (255 * (259 - adj.contrast));
   const brightnessOffset = adj.brightness * 2.55;
@@ -169,14 +263,21 @@ export function processCamoPixels(
   const tintWeight = Math.max(0, Math.min(1, adj.tintStrength / 100));
   const [tintR, tintG, tintB] = parseHexRgb(adj.tintHex);
   const glowFactor = 1 + (adj.glowBoost / 100) * 1.4;
-  const repeat = adj.tileRepeat;
+  const repeat = Math.max(1, adj.tileRepeat);
+  const angle = adj.rotationDeg;
+  const wrap = (v: number, m: number) => ((v % m) + m) % m;
 
-  for (let y = 0; y < size; y++) {
-    const sy = Math.floor((((y * repeat) % size) / size) * srcHeight) % srcHeight;
-    for (let x = 0; x < size; x++) {
-      const sx = Math.floor((((x * repeat) % size) / size) * srcWidth) % srcWidth;
+  for (let y = 0; y < dstHeight; y++) {
+    const cy = y / dstHeight - 0.5;
+    for (let x = 0; x < dstWidth; x++) {
+      const cx = x / dstWidth - 0.5;
+      const rx = angle === 90 ? -cy : angle === 180 ? -cx : angle === 270 ? cy : cx;
+      const ry = angle === 90 ? cx : angle === 180 ? -cy : angle === 270 ? -cx : cy;
+
+      const sx = wrap(Math.floor((rx * repeat + 0.5) * srcWidth), srcWidth);
+      const sy = wrap(Math.floor((ry * repeat + 0.5) * srcHeight), srcHeight);
       const srcIdx = (sy * srcWidth + sx) * 4;
-      const dstIdx = (y * size + x) * 4;
+      const dstIdx = (y * dstWidth + x) * 4;
 
       let r = srcRgba[srcIdx];
       let g = srcRgba[srcIdx + 1];
@@ -214,7 +315,6 @@ export function processCamoPixels(
         b *= boost;
       }
 
-      // Para camos animados en T6: convierte zonas negras en canal alfa transparente
       if (adj.blackToAlphaGlow) {
         const peak = Math.max(r, g, b);
         const alphaScale = Math.max(0, Math.min(1, (peak - 14) / 145));
@@ -320,7 +420,6 @@ function encodeDxtColorBlock(
     }
   }
 
-  // Ligero inset para reducir ruido de cuantización
   const insetR = (maxR - minR) >> 4;
   const insetG = (maxG - minG) >> 4;
   const insetB = (maxB - minB) >> 4;
@@ -334,7 +433,6 @@ function encodeDxtColorBlock(
   let c0 = rgb888To565(maxR, maxG, maxB);
   let c1 = rgb888To565(minR, minG, minB);
 
-  // En DXT5 siempre usamos el modo de 4 colores; en DXT1 forzamos c0 > c1 para 4 colores opacos
   if (c0 < c1) {
     const tmp = c0;
     c0 = c1;
@@ -427,9 +525,8 @@ function encodeDxt5AlphaBlock(
   out[outOffset] = a0;
   out[outOffset + 1] = a1;
 
-  // 16 índices de 3 bits cada uno = 48 bits = 6 bytes (en orden little-endian)
-  let bitsLow = 0; // primeros 8 píxeles (24 bits)
-  let bitsHigh = 0; // últimos 8 píxeles (24 bits)
+  let bitsLow = 0;
+  let bitsHigh = 0;
   for (let pi = 0; pi < 16; pi++) {
     const a = alphas[pi];
     let bestIdx = 0;
@@ -501,11 +598,11 @@ export function buildT6IwiBinary(
   width: number,
   height: number,
   format: IwiPixelFormat,
-  rawFileName: string
+  rawFileName: string,
+  role = 'color'
 ): IwiBuildResult {
   const formatCode = format === 'DXT5' ? 0x0d : format === 'DXT1' ? 0x0b : 0x01;
 
-  // Construir cadena de mipmaps desde nivel 0 (full) hasta 1x1
   const mipPixels: Array<{ data: Uint8ClampedArray; w: number; h: number }> = [
     { data: rgbaTopLevel, w: width, h: height },
   ];
@@ -522,12 +619,10 @@ export function buildT6IwiBinary(
 
   const encodedMips = mipPixels.map((m) => encodeMipLevel(m.data, m.w, m.h, format));
 
-  // Header IWI 0x1B = 4 bytes IwiVersionHeader + 60 bytes iwi27::IwiHeader = 64 bytes (0x40)
   const HEADER_SIZE = 64;
   const fileSizeForPicmip = new Uint32Array(8);
   let cumulativeSize = HEADER_SIZE;
 
-  // Orden en disco: del mip más pequeño (1x1) al más grande (nivel 0), igual que OpenAssetTools
   for (let mip = encodedMips.length - 1; mip >= 0; mip--) {
     cumulativeSize += encodedMips[mip].length;
     if (mip < 8) {
@@ -539,32 +634,24 @@ export function buildT6IwiBinary(
   const out = new Uint8Array(totalBytes);
   const view = new DataView(out.buffer);
 
-  // 0x00..0x03: 'IWi' + version 27 (0x1B)
   out[0] = 0x49; // 'I'
   out[1] = 0x57; // 'W'
   out[2] = 0x69; // 'i'
   out[3] = 0x1b; // 27 (T6 / BO2)
 
-  // 0x04..0x05: format & flags (0 = con mipmaps)
   out[4] = formatCode;
   out[5] = 0x00;
 
-  // 0x06..0x0B: dimensions[3] (width, height, depth=1) LE
   view.setUint16(6, width, true);
   view.setUint16(8, height, true);
   view.setUint16(10, 1, true);
 
-  // 0x0C..0x0F: gamma (0.0f)
   view.setFloat32(12, 0.0, true);
 
-  // 0x10..0x1F: maxGlossForMip[16] = ceros (ya inicializados)
-
-  // 0x20..0x3F: fileSizeForPicmip[8] LE
   for (let i = 0; i < 8; i++) {
     view.setUint32(0x20 + i * 4, fileSizeForPicmip[i], true);
   }
 
-  // 0x40+: datos de mipmaps desde el más pequeño al más grande
   let writeOffset = HEADER_SIZE;
   for (let mip = encodedMips.length - 1; mip >= 0; mip--) {
     const mipBytes = encodedMips[mip];
@@ -575,6 +662,7 @@ export function buildT6IwiBinary(
   return {
     bytes: out,
     fileName: normalizeIwiFileName(rawFileName),
+    role,
     width,
     height,
     format,
@@ -583,6 +671,111 @@ export function buildT6IwiBinary(
     headerSize: HEADER_SIZE,
     totalBytes,
   };
+}
+
+function createSolidRgba(width: number, height: number, value: number, alpha = 255): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < out.length; i += 4) {
+    out[i] = value;
+    out[i + 1] = value;
+    out[i + 2] = value;
+    out[i + 3] = alpha;
+  }
+  return out;
+}
+
+function scaleRgbaGlow(rgba: Uint8ClampedArray, glowPercent: number): Uint8ClampedArray {
+  const factor = Math.max(0, Math.min(1, glowPercent / 100));
+  const out = new Uint8ClampedArray(rgba.length);
+  for (let i = 0; i < rgba.length; i += 4) {
+    out[i] = clampByte(rgba[i] * factor);
+    out[i + 1] = clampByte(rgba[i + 1] * factor);
+    out[i + 2] = clampByte(rgba[i + 2] * factor);
+    out[i + 3] = clampByte(rgba[i + 3] * factor);
+  }
+  return out;
+}
+
+function buildLayerRgbaForSpec(
+  spec: CamoPackFileSpec,
+  slot: T6CamoSlot,
+  processedSquare: Uint8ClampedArray,
+  squareSize: number,
+  adj: CamoAdjustments
+): Uint8ClampedArray {
+  const isMovingArtwork = slot.supportsAnimationStyle && adj.animationStyle === 'moving-artwork';
+  const scaled = resizeRgba(processedSquare, squareSize, squareSize, spec.width, spec.height);
+
+  if (spec.role === 'icon') {
+    return scaled;
+  }
+
+  if (isMovingArtwork && !(slot.id === 'afterlife' && spec.isAlt)) {
+    if (/_heat\.iwi$/i.test(spec.name)) {
+      // Heat lleva el diseño en movimiento sobre el shader
+      const glowScale = 0.45 + (adj.glowBoost / 100) * 0.95;
+      const out = new Uint8ClampedArray(scaled.length);
+      for (let i = 0; i < scaled.length; i += 4) {
+        out[i] = clampByte(scaled[i] * glowScale);
+        out[i + 1] = clampByte(scaled[i + 1] * glowScale);
+        out[i + 2] = clampByte(scaled[i + 2] * glowScale);
+        out[i + 3] = 255;
+      }
+      return out;
+    }
+    if (/(?:reveal|ember|glow)\.iwi$/i.test(spec.name)) {
+      const isGlowOrEmber = /(?:glow|ember)\.iwi$/i.test(spec.name);
+      const val = isGlowOrEmber ? clampByte((160 * adj.glowBoost) / 100) : 255;
+      return createSolidRgba(spec.width, spec.height, val, 255);
+    }
+    // Capa color queda oscura base para que destaque la capa móvil heat
+    return createSolidRgba(spec.width, spec.height, 8, 255);
+  }
+
+  if (spec.role === 'effect' && /(?:glow|ember|_e\.iwi)/i.test(spec.name)) {
+    return scaleRgbaGlow(scaled, adj.glowBoost);
+  }
+
+  return scaled;
+}
+
+/**
+ * Compila todos los archivos `.iwi` reales requeridos por el slot BO2 seleccionado
+ * (color principal, capas animadas glow/heat/reveal/e e íconos de menú), exactamente como
+ * un pack de Plutonium Camos listo para `images/`.
+ */
+export function buildCamoPackFiles(
+  slot: T6CamoSlot,
+  processedSquare: Uint8ClampedArray,
+  squareSize: number,
+  adj: CamoAdjustments,
+  primaryOverrideName?: string
+): IwiBuildResult[] {
+  const customClean = primaryOverrideName?.trim()
+    ? normalizeIwiFileName(primaryOverrideName)
+    : '';
+  const hasCustomOverride =
+    customClean.length > 0 && customClean.toLowerCase() !== slot.defaultFileName.toLowerCase();
+
+  return slot.packFiles.map((spec, idx) => {
+    const fileName = idx === 0 && hasCustomOverride ? customClean : spec.name;
+    const layerRgba = buildLayerRgbaForSpec(spec, slot, processedSquare, squareSize, adj);
+    const layerFormat: IwiPixelFormat =
+      spec.role === 'effect' || adj.blackToAlphaGlow
+        ? 'DXT5'
+        : spec.role === 'icon'
+          ? 'DXT1'
+          : adj.format;
+
+    return buildT6IwiBinary(
+      layerRgba,
+      spec.width,
+      spec.height,
+      layerFormat,
+      fileName,
+      spec.role
+    );
+  });
 }
 
 export function inspectIwiHeader(bytes: Uint8Array): IwiHeaderInfo {

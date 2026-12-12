@@ -17,21 +17,24 @@ import kotlin.math.sin
 
 data class CamoAdjustments(
     val mode: CamoCategory = CamoCategory.ANIMATED,
+    val animationStyle: AnimationStyle = AnimationStyle.LAYERED,
     val resolution: Int = 512,
     val format: IwiPixelFormat = IwiPixelFormat.DXT5,
     val tileRepeat: Int = 1,
-    val brightness: Int = 5,
-    val contrast: Int = 24,
-    val saturation: Int = 20,
+    val rotationDeg: Int = 0,
+    val brightness: Int = 4,
+    val contrast: Int = 22,
+    val saturation: Int = 18,
     val tintColorArgb: Int = 0xFFF97316.toInt(),
     val tintStrength: Int = 0,
     val blackToAlphaGlow: Boolean = true,
-    val glowBoost: Int = 35
+    val glowBoost: Int = 50
 )
 
 data class IwiBuildResult(
     val bytes: ByteArray,
     val fileName: String,
+    val role: CamoLayerRole,
     val width: Int,
     val height: Int,
     val format: IwiPixelFormat,
@@ -170,14 +173,72 @@ object T6IwiEncoder {
         return out
     }
 
+    fun resizeArgb(src: IntArray, srcW: Int, srcH: Int, dstW: Int, dstH: Int): IntArray {
+        if (srcW == dstW && srcH == dstH) return src.copyOf()
+        val out = IntArray(dstW * dstH)
+        for (y in 0 until dstH) {
+            val fy = ((y + 0.5f) * srcH) / dstH - 0.5f
+            val y0 = floor(fy.toDouble()).toInt().coerceIn(0, srcH - 1)
+            val y1 = min(srcH - 1, y0 + 1)
+            val wy = (fy - y0).coerceIn(0f, 1f)
+
+            for (x in 0 until dstW) {
+                val fx = ((x + 0.5f) * srcW) / dstW - 0.5f
+                val x0 = floor(fx.toDouble()).toInt().coerceIn(0, srcW - 1)
+                val x1 = min(srcW - 1, x0 + 1)
+                val wx = (fx - x0).coerceIn(0f, 1f)
+
+                val c00 = src[y0 * srcW + x0]
+                val c10 = src[y0 * srcW + x1]
+                val c01 = src[y1 * srcW + x0]
+                val c11 = src[y1 * srcW + x1]
+
+                val w00 = (1f - wx) * (1f - wy)
+                val w10 = wx * (1f - wy)
+                val w01 = (1f - wx) * wy
+                val w11 = wx * wy
+
+                val a = clampByteF(
+                    ((c00 ushr 24) and 0xFF) * w00 +
+                        ((c10 ushr 24) and 0xFF) * w10 +
+                        ((c01 ushr 24) and 0xFF) * w01 +
+                        ((c11 ushr 24) and 0xFF) * w11
+                )
+                val r = clampByteF(
+                    ((c00 ushr 16) and 0xFF) * w00 +
+                        ((c10 ushr 16) and 0xFF) * w10 +
+                        ((c01 ushr 16) and 0xFF) * w01 +
+                        ((c11 ushr 16) and 0xFF) * w11
+                )
+                val g = clampByteF(
+                    ((c00 ushr 8) and 0xFF) * w00 +
+                        ((c10 ushr 8) and 0xFF) * w10 +
+                        ((c01 ushr 8) and 0xFF) * w01 +
+                        ((c11 ushr 8) and 0xFF) * w11
+                )
+                val b = clampByteF(
+                    (c00 and 0xFF) * w00 +
+                        (c10 and 0xFF) * w10 +
+                        (c01 and 0xFF) * w01 +
+                        (c11 and 0xFF) * w11
+                )
+                out[y * dstW + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return out
+    }
+
+    private fun wrapIndex(v: Int, m: Int): Int = ((v % m) + m) % m
+
     fun processCamoArgb(
         srcArgb: IntArray,
         srcWidth: Int,
         srcHeight: Int,
-        adj: CamoAdjustments
+        adj: CamoAdjustments,
+        dstWidth: Int = adj.resolution,
+        dstHeight: Int = adj.resolution
     ): IntArray {
-        val size = adj.resolution
-        val out = IntArray(size * size)
+        val out = IntArray(dstWidth * dstHeight)
         val contrastFactor = (259f * (adj.contrast + 255f)) / (255f * (259f - adj.contrast))
         val brightnessOffset = adj.brightness * 2.55f
         val satFactor = 1f + adj.saturation / 100f
@@ -187,11 +248,29 @@ object T6IwiEncoder {
         val tintB = adj.tintColorArgb and 0xFF
         val glowFactor = 1f + (adj.glowBoost / 100f) * 1.4f
         val repeat = adj.tileRepeat.coerceAtLeast(1)
+        val angle = when (adj.rotationDeg) {
+            90, 180, 270 -> adj.rotationDeg
+            else -> 0
+        }
 
-        for (y in 0 until size) {
-            val sy = ((((y * repeat) % size).toFloat() / size) * srcHeight).toInt().coerceIn(0, srcHeight - 1)
-            for (x in 0 until size) {
-                val sx = ((((x * repeat) % size).toFloat() / size) * srcWidth).toInt().coerceIn(0, srcWidth - 1)
+        for (y in 0 until dstHeight) {
+            val cy = y.toFloat() / dstHeight - 0.5f
+            for (x in 0 until dstWidth) {
+                val cx = x.toFloat() / dstWidth - 0.5f
+                val rx = when (angle) {
+                    90 -> -cy
+                    180 -> -cx
+                    270 -> cy
+                    else -> cx
+                }
+                val ry = when (angle) {
+                    90 -> cx
+                    180 -> -cy
+                    270 -> -cx
+                    else -> cy
+                }
+                val sx = wrapIndex(floor((rx * repeat + 0.5f) * srcWidth).toInt(), srcWidth)
+                val sy = wrapIndex(floor((ry * repeat + 0.5f) * srcHeight).toInt(), srcHeight)
                 val c = srcArgb[sy * srcWidth + sx]
 
                 var a = (c ushr 24) and 0xFF
@@ -233,7 +312,7 @@ object T6IwiEncoder {
                     a = 255
                 }
 
-                out[y * size + x] =
+                out[y * dstWidth + x] =
                     (clampByte(a) shl 24) or
                     (clampByteF(r) shl 16) or
                     (clampByteF(g) shl 8) or
@@ -241,6 +320,92 @@ object T6IwiEncoder {
             }
         }
         return out
+    }
+
+    private fun createSolidArgb(width: Int, height: Int, value: Int, alpha: Int = 255): IntArray {
+        val c = (clampByte(alpha) shl 24) or (clampByte(value) shl 16) or (clampByte(value) shl 8) or clampByte(value)
+        return IntArray(width * height) { c }
+    }
+
+    private fun scaleArgbGlow(argb: IntArray, glowPercent: Int): IntArray {
+        val factor = (glowPercent / 100f).coerceIn(0f, 1f)
+        val out = IntArray(argb.size)
+        for (i in argb.indices) {
+            val c = argb[i]
+            val a = clampByte((((c ushr 24) and 0xFF) * factor).toInt())
+            val r = clampByte((((c ushr 16) and 0xFF) * factor).toInt())
+            val g = clampByte((((c ushr 8) and 0xFF) * factor).toInt())
+            val b = clampByte(((c and 0xFF) * factor).toInt())
+            out[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        return out
+    }
+
+    private fun buildLayerArgbForSpec(
+        spec: CamoPackFileSpec,
+        slot: T6CamoSlot,
+        processedSquare: IntArray,
+        squareSize: Int,
+        adj: CamoAdjustments
+    ): IntArray {
+        val isMovingArtwork = slot.supportsAnimationStyle && adj.animationStyle == AnimationStyle.MOVING_ARTWORK
+        val scaled = resizeArgb(processedSquare, squareSize, squareSize, spec.width, spec.height)
+
+        if (spec.role == CamoLayerRole.ICON) return scaled
+
+        if (isMovingArtwork && !(slot.id == "afterlife" && spec.isAlt)) {
+            if (spec.name.endsWith("_heat.iwi", ignoreCase = true)) {
+                val glowScale = 0.45f + (adj.glowBoost / 100f) * 0.95f
+                return IntArray(scaled.size) { i ->
+                    val c = scaled[i]
+                    val r = clampByteF(((c ushr 16) and 0xFF) * glowScale)
+                    val g = clampByteF(((c ushr 8) and 0xFF) * glowScale)
+                    val b = clampByteF((c and 0xFF) * glowScale)
+                    (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            if (Regex("(?:reveal|ember|glow)\\.iwi$", RegexOption.IGNORE_CASE).containsMatchIn(spec.name)) {
+                val isGlowOrEmber = Regex("(?:glow|ember)\\.iwi$", RegexOption.IGNORE_CASE).containsMatchIn(spec.name)
+                val value = if (isGlowOrEmber) (160 * adj.glowBoost) / 100 else 255
+                return createSolidArgb(spec.width, spec.height, value, 255)
+            }
+            return createSolidArgb(spec.width, spec.height, 8, 255)
+        }
+
+        if (spec.role == CamoLayerRole.EFFECT && Regex("(?:glow|ember|_e\\.iwi)", RegexOption.IGNORE_CASE).containsMatchIn(spec.name)) {
+            return scaleArgbGlow(scaled, adj.glowBoost)
+        }
+
+        return scaled
+    }
+
+    fun buildCamoPackFiles(
+        slot: T6CamoSlot,
+        processedSquare: IntArray,
+        squareSize: Int,
+        adj: CamoAdjustments,
+        primaryOverrideName: String = ""
+    ): List<IwiBuildResult> {
+        val customClean = if (primaryOverrideName.isNotBlank()) normalizeIwiFileName(primaryOverrideName) else ""
+        val hasOverride = customClean.isNotEmpty() && !customClean.equals(slot.defaultFileName, ignoreCase = true)
+
+        return slot.packFiles.mapIndexed { idx, spec ->
+            val fileName = if (idx == 0 && hasOverride) customClean else spec.name
+            val layerArgb = buildLayerArgbForSpec(spec, slot, processedSquare, squareSize, adj)
+            val layerFormat = when {
+                spec.role == CamoLayerRole.EFFECT || adj.blackToAlphaGlow -> IwiPixelFormat.DXT5
+                spec.role == CamoLayerRole.ICON -> IwiPixelFormat.DXT1
+                else -> adj.format
+            }
+            buildT6IwiBinary(
+                argbTopLevel = layerArgb,
+                width = spec.width,
+                height = spec.height,
+                format = layerFormat,
+                rawFileName = fileName,
+                role = spec.role
+            )
+        }
     }
 
     private fun downsampleBox(src: IntArray, srcW: Int, srcH: Int): Triple<IntArray, Int, Int> {
@@ -455,10 +620,10 @@ object T6IwiEncoder {
             val out = ByteArray(width * height * 4)
             var idx = 0
             for (c in argb) {
-                out[idx++] = ((c ushr 16) and 0xFF).toByte() // R
-                out[idx++] = ((c ushr 8) and 0xFF).toByte()  // G
-                out[idx++] = (c and 0xFF).toByte()           // B
-                out[idx++] = ((c ushr 24) and 0xFF).toByte() // A
+                out[idx++] = ((c ushr 16) and 0xFF).toByte()
+                out[idx++] = ((c ushr 8) and 0xFF).toByte()
+                out[idx++] = (c and 0xFF).toByte()
+                out[idx++] = ((c ushr 24) and 0xFF).toByte()
             }
             return out
         }
@@ -488,7 +653,8 @@ object T6IwiEncoder {
         width: Int,
         height: Int,
         format: IwiPixelFormat,
-        rawFileName: String
+        rawFileName: String,
+        role: CamoLayerRole = CamoLayerRole.COLOR
     ): IwiBuildResult {
         val mips = mutableListOf(Triple(argbTopLevel, width, height))
         var curW = width
@@ -517,27 +683,20 @@ object T6IwiEncoder {
         val out = ByteArray(cumulative)
         val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
 
-        // Magic 'IWi' + version 27 (0x1B)
         out[0] = 0x49
         out[1] = 0x57
         out[2] = 0x69
         out[3] = 0x1B
 
-        // Format + flags (0 = has mipmaps)
         out[4] = format.formatCode.toByte()
         out[5] = 0x00
 
-        // dimensions[3]
         buf.putShort(6, width.toShort())
         buf.putShort(8, height.toShort())
         buf.putShort(10, 1.toShort())
 
-        // gamma = 0.0f
         buf.putFloat(12, 0f)
 
-        // 0x10..0x1F maxGlossForMip[16] ya inicializado a 0
-
-        // 0x20..0x3F fileSizeForPicmip[8]
         for (i in 0 until 8) {
             buf.putInt(0x20 + i * 4, fileSizeForPicmip[i])
         }
@@ -552,6 +711,7 @@ object T6IwiEncoder {
         return IwiBuildResult(
             bytes = out,
             fileName = normalizeIwiFileName(rawFileName),
+            role = role,
             width = width,
             height = height,
             format = format,

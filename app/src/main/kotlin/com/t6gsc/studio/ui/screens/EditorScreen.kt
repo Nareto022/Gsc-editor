@@ -109,6 +109,7 @@ fun EditorScreen(
     val linesCount = remember(state.editorValue.text) {
         state.editorValue.text.count { it == '\n' } + 1
     }
+    val isLargeFile = state.editorValue.text.length > 50_000 || linesCount > 1_500
 
     val activeFileReport = state.activeFile?.let { state.reportsByFile[it.name] }
     val errorLines = remember(activeFileReport) {
@@ -187,7 +188,7 @@ fun EditorScreen(
                     onClick = { importLauncher.launch(arrayOf("*/*")) },
                     modifier = Modifier.size(32.dp)
                 ) {
-                    Icon(Icons.Default.FileOpen, contentDescription = "Importar .gsc", tint = T6Colors.AccentCyan)
+                    Icon(Icons.Default.FileOpen, contentDescription = "Importar .gsc / .txt", tint = T6Colors.AccentCyan)
                 }
             }
             item {
@@ -218,6 +219,8 @@ fun EditorScreen(
                 Text(
                     text = if (hasErrors) {
                         "${state.totalErrors} errores • ${state.totalWarnings} avisos (tocar para ver)"
+                    } else if (isLargeFile) {
+                        "Modo ligero ($linesCount líneas) • Tocar Empaquetar para compilar"
                     } else {
                         "Sintaxis válida • ${state.totalWarnings} avisos"
                     },
@@ -301,30 +304,32 @@ fun EditorScreen(
                     .verticalScroll(verticalScroll)
                     .padding(vertical = 8.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .width(44.dp)
-                        .drawBehind {
-                            drawLine(
-                                color = T6Colors.Border,
-                                start = Offset(size.width, 0f),
-                                end = Offset(size.width, size.height),
-                                strokeWidth = 1.dp.toPx()
+                if (!isLargeFile) {
+                    Column(
+                        modifier = Modifier
+                            .width(44.dp)
+                            .drawBehind {
+                                drawLine(
+                                    color = T6Colors.Border,
+                                    start = Offset(size.width, 0f),
+                                    end = Offset(size.width, size.height),
+                                    strokeWidth = 1.dp.toPx()
+                                )
+                            }
+                            .padding(end = 6.dp),
+                        horizontalAlignment = Alignment.End
+                    ) {
+                        for (lineNum in 1..linesCount) {
+                            val isErrorLine = lineNum in errorLines
+                            Text(
+                                text = lineNum.toString(),
+                                color = if (isErrorLine) T6Colors.ErrorRed else T6Colors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                fontWeight = if (isErrorLine) FontWeight.Bold else FontWeight.Normal
                             )
                         }
-                        .padding(end = 6.dp),
-                    horizontalAlignment = Alignment.End
-                ) {
-                    for (lineNum in 1..linesCount) {
-                        val isErrorLine = lineNum in errorLines
-                        Text(
-                            text = lineNum.toString(),
-                            color = if (isErrorLine) T6Colors.ErrorRed else T6Colors.TextMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                            fontWeight = if (isErrorLine) FontWeight.Bold else FontWeight.Normal
-                        )
                     }
                 }
 

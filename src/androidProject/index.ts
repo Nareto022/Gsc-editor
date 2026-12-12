@@ -91,13 +91,18 @@ object SafExporter {
         return runCatching {
             val doc = DocumentFile.fromSingleUri(context, fileUri)
             val rawName = doc?.name ?: "importado.gsc"
-            val fileName = if (
-                rawName.endsWith(".gsc", ignoreCase = true) ||
-                rawName.endsWith(".gsh", ignoreCase = true)
-            ) {
-                rawName
+            val strippedTxt = if (rawName.endsWith(".txt", ignoreCase = true)) {
+                rawName.dropLast(4).ifBlank { "importado" }
             } else {
-                "$rawName.gsc"
+                rawName
+            }
+            val fileName = if (
+                strippedTxt.endsWith(".gsc", ignoreCase = true) ||
+                strippedTxt.endsWith(".gsh", ignoreCase = true)
+            ) {
+                strippedTxt
+            } else {
+                "$strippedTxt.gsc"
             }
 
             val bytes = context.contentResolver.openInputStream(fileUri)?.use { input ->
@@ -113,10 +118,10 @@ object SafExporter {
                         isClient = fileName.contains(".csc", ignoreCase = true)
                     ).getOrElse { err ->
                         error(
-                            "El archivo es bytecode compilado (\${inspection.kind.label}) y falló el descompilador nativo: \${err.localizedMessage ?: "error desconocido"}\\n\${inspection.summaryText}"
+                            "El archivo es bytecode compilado (\${inspection.kind}) y falló el descompilador nativo: \${err.localizedMessage ?: "error desconocido"}\\n\${inspection.summaryText}"
                         )
                     }
-                    val headerComment = "// Descompilado con xensik/gsc-tool desde \${inspection.kind.label}" +
+                    val headerComment = "// Descompilado con xensik/gsc-tool desde \${inspection.kind}" +
                         (inspection.scriptName?.let { " ($it)" } ?: "") + "\\n"
                     return@runCatching fileName to (headerComment + decompiled)
                 }
@@ -353,26 +358,46 @@ object SafExporter {
         rawFileName: String,
         iwiBytes: ByteArray
     ): Result<String> {
+        return exportMultiIwiToImagesStructure(
+            context = context,
+            treeUri = treeUri,
+            files = listOf(normalizeIwiName(rawFileName) to iwiBytes)
+        )
+    }
+
+    fun exportMultiIwiToImagesStructure(
+        context: Context,
+        treeUri: Uri,
+        files: List<Pair<String, ByteArray>>
+    ): Result<String> {
         return runCatching {
             val rootFolder = DocumentFile.fromTreeUri(context, treeUri)
                 ?: error("No se pudo acceder a la carpeta seleccionada.")
 
-            val imagesDir = rootFolder.findFile("images")?.takeIf { it.isDirectory }
-                ?: rootFolder.createDirectory("images")
-                ?: error("No se pudo crear la carpeta 'images'.")
+            val imagesDir = if (rootFolder.name.equals("images", ignoreCase = true)) {
+                rootFolder
+            } else {
+                rootFolder.findFile("images")?.takeIf { it.isDirectory }
+                    ?: rootFolder.createDirectory("images")
+                    ?: error("No se pudo crear la carpeta 'images'.")
+            }
 
-            val fileName = normalizeIwiName(rawFileName)
-            imagesDir.findFile(fileName)?.delete()
+            var exportedCount = 0
+            for ((rawName, bytes) in files) {
+                val fileName = normalizeIwiName(rawName)
+                imagesDir.findFile(fileName)?.delete()
 
-            val targetFile = imagesDir.createFile("application/octet-stream", fileName)
-                ?: error("No se pudo crear '$fileName' dentro de images/.")
+                val targetFile = imagesDir.createFile("application/octet-stream", fileName)
+                    ?: error("No se pudo crear '$fileName' dentro de images/.")
 
-            context.contentResolver.openOutputStream(targetFile.uri, "w")?.use { stream ->
-                stream.write(iwiBytes)
-                stream.flush()
-            } ?: error("No se pudo abrir el flujo de escritura.")
+                context.contentResolver.openOutputStream(targetFile.uri, "w")?.use { stream ->
+                    stream.write(bytes)
+                    stream.flush()
+                } ?: error("No se pudo abrir el flujo de escritura para $fileName.")
+                exportedCount++
+            }
 
-            "\${rootFolder.name ?: "Juego"}/images/$fileName"
+            "\${rootFolder.name ?: "Juego"}/images ($exportedCount .iwi)"
         }
     }
 
@@ -385,32 +410,61 @@ object SafExporter {
         formatLabel: String,
         resolution: Int
     ): Result<String> {
+        return exportMultiIwiCamoZip(
+            context = context,
+            treeUri = treeUri,
+            slotLabel = rawFileName,
+            equipName = rawFileName,
+            files = listOf(normalizeIwiName(rawFileName) to iwiBytes),
+            modeLabel = modeLabel,
+            formatLabel = formatLabel,
+            resolution = resolution
+        )
+    }
+
+    fun exportMultiIwiCamoZip(
+        context: Context,
+        treeUri: Uri,
+        slotLabel: String,
+        equipName: String,
+        files: List<Pair<String, ByteArray>>,
+        modeLabel: String,
+        formatLabel: String,
+        resolution: Int
+    ): Result<String> {
         return runCatching {
             val folder = DocumentFile.fromTreeUri(context, treeUri)
                 ?: error("No se pudo acceder a la carpeta seleccionada.")
 
-            val fileName = normalizeIwiName(rawFileName)
-            val baseName = fileName.removeSuffix(".iwi").removeSuffix(".IWI")
-            val zipName = "\${baseName}_T6_Camo.zip"
-            val iwiPath = "images/$fileName"
+            val slug = equipName.lowercase()
+                .replace(Regex("[^a-z0-9]+"), "-")
+                .trim('-')
+                .ifEmpty { "custom-camo" }
+            val zipName = "T6_Camo_\${slug}_Pack.zip"
+            val fileListText = files.joinToString("\\n") { (name, bytes) ->
+                " - images/\${normalizeIwiName(name)} (\${bytes.size / 1024} KB)"
+            }
 
             val readme = """
-                CUSTOM CAMO T6 EXPORTADO POR T6 GSC STUDIO
-                ===========================================
-                Archivo: $iwiPath
-                Formato: IWI v27 (0x1B) - $formatLabel - \${resolution}x$resolution
-                Tipo: $modeLabel
+                CUSTOM CAMO PACK T6 EXPORTADO POR T6 GSC STUDIO
+                ================================================
+                Slot BO2 a equipar: $slotLabel
+                Formato base: IWI v27 (0x1B) - $formatLabel - \${resolution}x$resolution
+                Estilo: $modeLabel
+                Archivos incluidos (\${files.size}):
+                $fileListText
 
                 1) T6REQUIEM 2.4.1 (ANDROID):
-                   Copia la carpeta 'images' dentro de 't6r/data/' de modo que quede:
-                   t6r/data/images/$fileName
+                   Copia la carpeta 'images' dentro de 't6r/data/' de modo que queden en:
+                   t6r/data/images/
 
                 2) PLUTONIUM T6 (PC):
                    Copia la carpeta 'images' dentro de:
                    %localappdata%\\Plutonium\\storage\\t6\\
-                   Resultado: %localappdata%\\Plutonium\\storage\\t6\\images\\$fileName
 
-                NOTA: Los camos .iwi reemplazan el asset del mismo nombre y no causan error opcode 83.
+                3) EN EL JUEGO:
+                   Reinicia Black Ops 2 Multijugador y equipa '$equipName'.
+                   NOTA: Los camos .iwi son 100% visuales y no causan error opcode 83.
             """.trimIndent() + "\\n"
 
             folder.findFile(zipName)?.delete()
@@ -419,7 +473,10 @@ object SafExporter {
 
             context.contentResolver.openOutputStream(targetZip.uri, "w")?.use { out ->
                 ZipOutputStream(out).use { zos ->
-                    writeZipBinaryEntry(zos, iwiPath, iwiBytes)
+                    for ((rawName, bytes) in files) {
+                        val fileName = normalizeIwiName(rawName)
+                        writeZipBinaryEntry(zos, "images/$fileName", bytes)
+                    }
                     writeZipEntry(zos, "LEEME_CAMOS.txt", readme)
                 }
             } ?: error("No se pudo escribir el archivo ZIP de camo.")
@@ -763,7 +820,7 @@ class GscSyntaxVisualTransformation(
 
     override fun filter(text: AnnotatedString): TransformedText {
         val raw = text.text
-        if (raw.isEmpty()) {
+        if (raw.isEmpty() || raw.length > 50_000) {
             return TransformedText(text, OffsetMapping.Identity)
         }
 
@@ -820,11 +877,14 @@ import com.t6gsc.studio.data.model.GscFile
 import com.t6gsc.studio.data.model.GscProject
 import com.t6gsc.studio.data.model.T6ClientTarget
 import com.t6gsc.studio.data.model.T6GameMode
+import com.t6gsc.studio.engine.camo.AnimationStyle
 import com.t6gsc.studio.engine.camo.CamoAdjustments
 import com.t6gsc.studio.engine.camo.CamoCategory
 import com.t6gsc.studio.engine.camo.CamoGameScope
+import com.t6gsc.studio.engine.camo.IwiBuildResult
 import com.t6gsc.studio.engine.camo.IwiPixelFormat
 import com.t6gsc.studio.engine.camo.T6CamoCatalog
+import com.t6gsc.studio.engine.camo.T6CamoSlot
 import com.t6gsc.studio.engine.camo.T6IwiEncoder
 import com.t6gsc.studio.engine.gsc.autocomplete.AutocompleteSuggestion
 import com.t6gsc.studio.engine.gsc.autocomplete.GscAutocompleteEngine
@@ -940,14 +1000,17 @@ class StudioViewModel : ViewModel() {
 
     fun selectTab(tab: StudioTab) {
         _uiState.update { state ->
-            if (tab == StudioTab.BUNDLER) {
-                state.copy(
+            when (tab) {
+                StudioTab.BUNDLER -> state.copy(
                     selectedTab = tab,
                     bundleResult = bundler.bundle(state.project.files, state.bundleMinify),
                     asmResult = asmGenerator.generate(state.project.files, state.bundleOutputName)
                 )
-            } else {
-                state.copy(selectedTab = tab)
+                StudioTab.VALIDATOR -> state.copy(
+                    selectedTab = tab,
+                    reportsByFile = validateAllFiles(state.project)
+                )
+                else -> state.copy(selectedTab = tab)
             }
         }
     }
@@ -1015,18 +1078,31 @@ class StudioViewModel : ViewModel() {
 
     fun importGscFile(context: Context, uri: Uri) {
         SafExporter.readGscFile(context, uri).onSuccess { (fileName, content) ->
-            val imported = GscFile(name = fileName, content = content, isEntryPoint = false)
+            val linesCount = content.count { it == '\\n' } + 1
+            val isMassive = content.length > 15_000 || linesCount >= 400
+            val imported = GscFile(
+                name = fileName,
+                content = content,
+                isEntryPoint = isMassive
+            )
             _uiState.update { state ->
-                val updatedProject = state.project.copy(files = state.project.files + imported)
-                val reports = validateAllFiles(updatedProject)
+                val updatedFiles = if (isMassive) listOf(imported) else (state.project.files + imported)
+                val updatedProject = state.project.copy(files = updatedFiles)
+                val reports = if (content.length > 80_000) emptyMap() else validateAllFiles(updatedProject)
+                val nextOutputName = if (isMassive && !T6BuiltinRegistry.isProtectedBaseScript(fileName)) {
+                    fileName
+                } else {
+                    state.bundleOutputName
+                }
                 state.copy(
                     selectedTab = StudioTab.EDITOR,
                     project = updatedProject,
                     activeFileId = imported.id,
                     editorValue = TextFieldValue(imported.content),
                     reportsByFile = reports,
+                    bundleOutputName = nextOutputName,
                     bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify),
-                    statusMessage = "Archivo '$fileName' importado."
+                    statusMessage = "Archivo '$fileName' importado ($linesCount líneas)."
                 )
             }
         }.onFailure { err ->
@@ -1063,11 +1139,20 @@ class StudioViewModel : ViewModel() {
     fun onCodeChanged(newValue: TextFieldValue) {
         _uiState.update { state ->
             val currentFile = state.activeFile ?: return@update state
-            val updatedFiles = state.project.files.map { file ->
-                if (file.id == currentFile.id) file.copy(content = newValue.text) else file
+            val textChanged = newValue.text != currentFile.content
+            val updatedFiles = if (textChanged) {
+                state.project.files.map { file ->
+                    if (file.id == currentFile.id) file.copy(content = newValue.text) else file
+                }
+            } else {
+                state.project.files
             }
-            val updatedProject = state.project.copy(files = updatedFiles)
-            val reports = validateAllFiles(updatedProject)
+            val updatedProject = if (textChanged) state.project.copy(files = updatedFiles) else state.project
+            val reports = if (!textChanged || newValue.text.length > 50_000) {
+                state.reportsByFile
+            } else {
+                validateAllFiles(updatedProject)
+            }
             val otherCodes = updatedFiles.filter { it.id != currentFile.id }.map { it.content }
             val (prefix, suggestions) = autocomplete.suggest(
                 newValue.text,
@@ -1554,6 +1639,13 @@ class StudioViewModel : ViewModel() {
 
     // ==================== CUSTOM CAMOS STUDIO (.IWI T6) ====================
 
+    private fun currentCamoSlot(state: StudioUiState = _uiState.value): T6CamoSlot {
+        val scoped = T6CamoCatalog.slotsForScope(state.camoGameScope)
+        return scoped.firstOrNull { it.id == state.camoSlotId }
+            ?: scoped.firstOrNull()
+            ?: T6CamoCatalog.slots.first()
+    }
+
     fun setCamoGameScope(scope: CamoGameScope) {
         val scoped = T6CamoCatalog.slotsForScope(scope)
         val matchingSlot = scoped.firstOrNull { it.category == _uiState.value.camoAdjustments.mode }
@@ -1564,7 +1656,7 @@ class StudioViewModel : ViewModel() {
                 mode = matchingSlot.category,
                 format = matchingSlot.recommendedFormat,
                 blackToAlphaGlow = matchingSlot.category == CamoCategory.ANIMATED,
-                glowBoost = if (matchingSlot.category == CamoCategory.ANIMATED) maxOf(state.camoAdjustments.glowBoost, 30) else 0
+                glowBoost = if (matchingSlot.category == CamoCategory.ANIMATED) maxOf(state.camoAdjustments.glowBoost, 50) else state.camoAdjustments.glowBoost
             )
             state.copy(
                 camoGameScope = scope,
@@ -1586,7 +1678,7 @@ class StudioViewModel : ViewModel() {
                 mode = mode,
                 format = if (mode == CamoCategory.ANIMATED) IwiPixelFormat.DXT5 else IwiPixelFormat.DXT1,
                 blackToAlphaGlow = mode == CamoCategory.ANIMATED,
-                glowBoost = if (mode == CamoCategory.ANIMATED) maxOf(state.camoAdjustments.glowBoost, 30) else 0
+                glowBoost = if (mode == CamoCategory.ANIMATED) maxOf(state.camoAdjustments.glowBoost, 50) else 0
             )
             state.copy(
                 camoSlotId = matchingSlot.id,
@@ -1603,7 +1695,8 @@ class StudioViewModel : ViewModel() {
             val nextAdj = state.camoAdjustments.copy(
                 mode = slot.category,
                 format = slot.recommendedFormat,
-                blackToAlphaGlow = slot.category == CamoCategory.ANIMATED
+                blackToAlphaGlow = slot.category == CamoCategory.ANIMATED,
+                glowBoost = if (slot.category == CamoCategory.ANIMATED && state.camoAdjustments.glowBoost == 0) 50 else state.camoAdjustments.glowBoost
             )
             state.copy(
                 camoSlotId = slot.id,
@@ -1618,16 +1711,39 @@ class StudioViewModel : ViewModel() {
         _uiState.update { it.copy(camoOutputName = name) }
     }
 
+    fun resetCamo() {
+        val slot = currentCamoSlot()
+        val defaultRecipe = T6CamoCatalog.recipes.first()
+        val nextAdj = CamoAdjustments(
+            mode = slot.category,
+            animationStyle = AnimationStyle.LAYERED,
+            resolution = 512,
+            format = slot.recommendedFormat,
+            tileRepeat = 1,
+            rotationDeg = 0,
+            blackToAlphaGlow = slot.category == CamoCategory.ANIMATED,
+            glowBoost = 50
+        )
+        _uiState.update { state ->
+            state.copy(
+                camoUploadedImageName = null,
+                camoUploadedArgb = null,
+                camoRecipeId = defaultRecipe.id,
+                camoOutputName = slot.defaultFileName,
+                camoAdjustments = nextAdj,
+                camoPreviewArgb = buildPreviewPixels(null, 256, defaultRecipe.id, nextAdj),
+                statusMessage = "Camo reiniciado para \${slot.equipName}."
+            )
+        }
+    }
+
     fun selectCamoRecipe(recipeId: String) {
         val recipe = T6CamoCatalog.recipes.firstOrNull { it.id == recipeId } ?: return
         _uiState.update { state ->
             val nextAdj = state.camoAdjustments.copy(
-                mode = recipe.category,
-                format = if (recipe.category == CamoCategory.ANIMATED) IwiPixelFormat.DXT5 else IwiPixelFormat.DXT1,
                 brightness = recipe.defaultBrightness,
                 contrast = recipe.defaultContrast,
                 saturation = recipe.defaultSaturation,
-                blackToAlphaGlow = recipe.defaultBlackToAlpha,
                 glowBoost = recipe.defaultGlowBoost
             )
             state.copy(
@@ -1691,8 +1807,9 @@ class StudioViewModel : ViewModel() {
         return T6IwiEncoder.processCamoArgb(src, srcSize, srcSize, previewAdj)
     }
 
-    private fun compileCurrentCamoIwi(): Pair<String, ByteArray> {
+    private fun compileCurrentCamoPack(): List<IwiBuildResult> {
         val state = _uiState.value
+        val slot = currentCamoSlot(state)
         val adj = state.camoAdjustments
         val targetSize = adj.resolution
         val uploaded = state.camoUploadedArgb
@@ -1701,15 +1818,14 @@ class StudioViewModel : ViewModel() {
         } else {
             T6IwiEncoder.generateProceduralArgb(state.camoRecipeId, targetSize) to targetSize
         }
-        val processed = T6IwiEncoder.processCamoArgb(src, srcSize, srcSize, adj)
-        val built = T6IwiEncoder.buildT6IwiBinary(
-            argbTopLevel = processed,
-            width = targetSize,
-            height = targetSize,
-            format = adj.format,
-            rawFileName = state.camoOutputName
+        val processed = T6IwiEncoder.processCamoArgb(src, srcSize, srcSize, adj, targetSize, targetSize)
+        return T6IwiEncoder.buildCamoPackFiles(
+            slot = slot,
+            processedSquare = processed,
+            squareSize = targetSize,
+            adj = adj,
+            primaryOverrideName = state.camoOutputName
         )
-        return built.fileName to built.bytes
     }
 
     fun exportCamoIwiDirect(context: Context) {
@@ -1718,9 +1834,9 @@ class StudioViewModel : ViewModel() {
             _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta destino.") }
             return
         }
-        val (fileName, bytes) = compileCurrentCamoIwi()
-        SafExporter.exportIwiFile(context, uri, fileName, bytes).onSuccess { path ->
-            _uiState.update { it.copy(statusMessage = "Camo .iwi guardado (\${bytes.size / 1024} KB): $path") }
+        val primary = compileCurrentCamoPack().first()
+        SafExporter.exportIwiFile(context, uri, primary.fileName, primary.bytes).onSuccess { path ->
+            _uiState.update { it.copy(statusMessage = "Camo .iwi principal guardado (\${primary.bytes.size / 1024} KB): $path") }
         }.onFailure { err ->
             _uiState.update { it.copy(statusMessage = "Error al exportar .iwi: \${err.localizedMessage ?: "desconocido"}") }
         }
@@ -1732,9 +1848,13 @@ class StudioViewModel : ViewModel() {
             _uiState.update { it.copy(statusMessage = "Primero selecciona la carpeta 't6r/data' o carpeta de mods.") }
             return
         }
-        val (fileName, bytes) = compileCurrentCamoIwi()
-        SafExporter.exportIwiToImagesStructure(context, uri, fileName, bytes).onSuccess { path ->
-            _uiState.update { it.copy(statusMessage = "Camo listo en $path (\${bytes.size / 1024} KB)") }
+        val pack = compileCurrentCamoPack()
+        SafExporter.exportMultiIwiToImagesStructure(
+            context = context,
+            treeUri = uri,
+            files = pack.map { it.fileName to it.bytes }
+        ).onSuccess { path ->
+            _uiState.update { it.copy(statusMessage = "\${pack.size} archivos .iwi guardados en $path") }
         }.onFailure { err ->
             _uiState.update { it.copy(statusMessage = "Error al guardar en images/: \${err.localizedMessage ?: "desconocido"}") }
         }
@@ -1747,17 +1867,24 @@ class StudioViewModel : ViewModel() {
             _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta destino.") }
             return
         }
-        val (fileName, bytes) = compileCurrentCamoIwi()
-        SafExporter.exportCamoZip(
+        val slot = currentCamoSlot(state)
+        val pack = compileCurrentCamoPack()
+        val styleText = if (slot.supportsAnimationStyle) {
+            state.camoAdjustments.animationStyle.label
+        } else {
+            state.camoAdjustments.mode.label
+        }
+        SafExporter.exportMultiIwiCamoZip(
             context = context,
             treeUri = uri,
-            rawFileName = fileName,
-            iwiBytes = bytes,
-            modeLabel = state.camoAdjustments.mode.label,
+            slotLabel = slot.label,
+            equipName = slot.equipName,
+            files = pack.map { it.fileName to it.bytes },
+            modeLabel = styleText,
             formatLabel = state.camoAdjustments.format.name,
             resolution = state.camoAdjustments.resolution
         ).onSuccess { path ->
-            _uiState.update { it.copy(statusMessage = "ZIP de Camo exportado: $path") }
+            _uiState.update { it.copy(statusMessage = "Pack Camo ZIP (\${pack.size} .iwi) exportado: $path") }
         }.onFailure { err ->
             _uiState.update { it.copy(statusMessage = "Error al exportar ZIP de camo: \${err.localizedMessage ?: "desconocido"}") }
         }
@@ -1880,6 +2007,7 @@ fun EditorScreen(
     val linesCount = remember(state.editorValue.text) {
         state.editorValue.text.count { it == '\\n' } + 1
     }
+    val isLargeFile = state.editorValue.text.length > 50_000 || linesCount > 1_500
 
     val activeFileReport = state.activeFile?.let { state.reportsByFile[it.name] }
     val errorLines = remember(activeFileReport) {
@@ -1958,7 +2086,7 @@ fun EditorScreen(
                     onClick = { importLauncher.launch(arrayOf("*/*")) },
                     modifier = Modifier.size(32.dp)
                 ) {
-                    Icon(Icons.Default.FileOpen, contentDescription = "Importar .gsc", tint = T6Colors.AccentCyan)
+                    Icon(Icons.Default.FileOpen, contentDescription = "Importar .gsc / .txt", tint = T6Colors.AccentCyan)
                 }
             }
             item {
@@ -1989,6 +2117,8 @@ fun EditorScreen(
                 Text(
                     text = if (hasErrors) {
                         "\${state.totalErrors} errores • \${state.totalWarnings} avisos (tocar para ver)"
+                    } else if (isLargeFile) {
+                        "Modo ligero ($linesCount líneas) • Tocar Empaquetar para compilar"
                     } else {
                         "Sintaxis válida • \${state.totalWarnings} avisos"
                     },
@@ -2072,30 +2202,32 @@ fun EditorScreen(
                     .verticalScroll(verticalScroll)
                     .padding(vertical = 8.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .width(44.dp)
-                        .drawBehind {
-                            drawLine(
-                                color = T6Colors.Border,
-                                start = Offset(size.width, 0f),
-                                end = Offset(size.width, size.height),
-                                strokeWidth = 1.dp.toPx()
+                if (!isLargeFile) {
+                    Column(
+                        modifier = Modifier
+                            .width(44.dp)
+                            .drawBehind {
+                                drawLine(
+                                    color = T6Colors.Border,
+                                    start = Offset(size.width, 0f),
+                                    end = Offset(size.width, size.height),
+                                    strokeWidth = 1.dp.toPx()
+                                )
+                            }
+                            .padding(end = 6.dp),
+                        horizontalAlignment = Alignment.End
+                    ) {
+                        for (lineNum in 1..linesCount) {
+                            val isErrorLine = lineNum in errorLines
+                            Text(
+                                text = lineNum.toString(),
+                                color = if (isErrorLine) T6Colors.ErrorRed else T6Colors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                fontWeight = if (isErrorLine) FontWeight.Bold else FontWeight.Normal
                             )
                         }
-                        .padding(end = 6.dp),
-                    horizontalAlignment = Alignment.End
-                ) {
-                    for (lineNum in 1..linesCount) {
-                        val isErrorLine = lineNum in errorLines
-                        Text(
-                            text = lineNum.toString(),
-                            color = if (isErrorLine) T6Colors.ErrorRed else T6Colors.TextMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                            fontWeight = if (isErrorLine) FontWeight.Bold else FontWeight.Normal
-                        )
                     }
                 }
 
@@ -3479,6 +3611,25 @@ class GscEngineTest {
         assertEquals(7, iwi.mipMapCount)
         assertEquals(iwi.bytes.size, info.totalExpectedBytes)
         assertEquals("camo_afterlife_col.iwi", iwi.fileName)
+    }
+
+    @Test
+    fun \`pack multi-archivo Cyborg genera capas exactas BO2 con rotacion 90 grados\`() {
+        val cyborg = com.t6gsc.studio.engine.camo.T6CamoCatalog.slots.first { it.id == "cyborg" }
+        val raw = T6IwiEncoder.generateProceduralArgb("cyber_circuit", 64)
+        val adj = CamoAdjustments(
+            resolution = 64,
+            rotationDeg = 90,
+            tileRepeat = 2,
+            animationStyle = com.t6gsc.studio.engine.camo.AnimationStyle.MOVING_ARTWORK
+        )
+        val processed = T6IwiEncoder.processCamoArgb(raw, 64, 64, adj)
+        val pack = T6IwiEncoder.buildCamoPackFiles(cyborg, processed, 64, adj)
+
+        assertEquals(cyborg.packFiles.size, pack.size)
+        assertTrue(pack.any { it.fileName == "~-gcamo_cybertron_col.iwi" })
+        assertTrue(pack.any { it.fileName == "camo_cybertron_heat.iwi" })
+        assertTrue(pack.all { T6IwiEncoder.inspectIwiHeader(it.bytes).valid })
     }
 }
 `,
