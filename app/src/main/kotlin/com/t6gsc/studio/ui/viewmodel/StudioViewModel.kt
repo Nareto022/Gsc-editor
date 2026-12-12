@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
+import com.t6gsc.studio.data.export.ImportedSafScript
 import com.t6gsc.studio.data.export.SafExporter
 import com.t6gsc.studio.data.model.GscFile
 import com.t6gsc.studio.data.model.GscProject
@@ -97,6 +98,7 @@ class StudioViewModel : ViewModel() {
     private val autocomplete = GscAutocompleteEngine()
     private val bundler = GscBundler()
     private val asmGenerator = GscAsmGenerator()
+    private val rawBinaryCache = mutableMapOf<String, ByteArray>()
 
     private val _uiState = MutableStateFlow(createInitialState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -213,6 +215,7 @@ class StudioViewModel : ViewModel() {
         SafExporter.readGscFile(context, uri).onSuccess { (fileName, content) ->
             val linesCount = content.count { it == '\n' } + 1
             val isMassive = content.length > 15_000 || linesCount >= 400
+            if (isMassive) rawBinaryCache.clear()
             val imported = GscFile(
                 name = fileName,
                 content = content,
@@ -241,6 +244,178 @@ class StudioViewModel : ViewModel() {
         }.onFailure { err ->
             _uiState.update {
                 it.copy(statusMessage = "Error al importar: ${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun importMultipleGscFiles(context: Context, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            importGscFile(context, uris.first())
+            return
+        }
+        SafExporter.readMultipleGscFiles(context, uris).onSuccess { items ->
+            applyImportedBatch(items, "múltiples archivos")
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al importar archivos: ${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun importMapsFolder(context: Context, treeUri: Uri) {
+        SafExporter.readMapsFolderTree(context, treeUri).onSuccess { (folderName, items) ->
+            applyImportedBatch(items, folderName)
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al abrir carpeta '$treeUri': ${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    private fun applyImportedBatch(items: List<ImportedSafScript>, sourceLabel: String) {
+        if (items.isEmpty()) return
+        rawBinaryCache.clear()
+
+        val newFiles = items.mapIndexed { idx, item ->
+            val file = GscFile(
+                name = item.name,
+                content = item.content,
+                isEntryPoint = idx == 0,
+                includeInBundle = true,
+                relativePath = item.relativePath
+            )
+            if (item.isCompiledBinary) {
+                rawBinaryCache[file.id] = item.rawBytes
+            }
+            file
+        }
+
+        val isZombies = newFiles.any { (it.relativePath ?: it.name).lowercase().contains("/zm/") }
+        val totalChars = newFiles.sumOf { it.content.length }
+        val decompiledCount = items.count { it.isCompiledBinary && !it.content.startsWith("// Archivo binario compilado") }
+
+        _uiState.update { state ->
+            val updatedProject = GscProject(
+                name = sourceLabel.ifBlank { "Mod Pack T6" },
+                gameMode = if (isZombies) T6GameMode.ZOMBIES else T6GameMode.MULTIPLAYER,
+                files = newFiles
+            )
+            val reports = if (totalChars > 80_000) emptyMap() else validateAllFiles(updatedProject)
+            val firstSafe = newFiles.firstOrNull { !T6BuiltinRegistry.isProtectedBaseScript(it.name) }
+            val nextOutputName = firstSafe?.name ?: state.bundleOutputName
+            val firstFile = newFiles.first()
+            val decompNote = if (decompiledCount > 0) " ($decompiledCount descompilados)" else ""
+
+            state.copy(
+                selectedTab = StudioTab.EDITOR,
+                project = updatedProject,
+                activeFileId = firstFile.id,
+                editorValue = TextFieldValue(firstFile.content),
+                reportsByFile = reports,
+                bundleOutputName = nextOutputName,
+                bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify),
+                asmResult = asmGenerator.generate(updatedProject.files, nextOutputName),
+                statusMessage = "Carpeta '$sourceLabel': ${newFiles.size} archivos cargados$decompNote."
+            )
+        }
+    }
+
+    fun adaptMapsToSafeScript() {
+        _uiState.update { state ->
+            val adapted = state.project.files.mapIndexed { idx, file ->
+                val safeName = if (T6BuiltinRegistry.isProtectedBaseScript(file.name)) {
+                    if (idx == 0) "mi_mod_menu.gsc" else "parte_${idx + 1}_${file.name.trimStart('_')}"
+                } else {
+                    file.name
+                }
+                file.copy(
+                    name = safeName,
+                    relativePath = null
+                )
+            }
+            val updatedProject = state.project.copy(files = adapted)
+            val nextOutput = adapted.firstOrNull()?.name ?: state.bundleOutputName
+            state.copy(
+                project = updatedProject,
+                bundleOutputName = nextOutput,
+                reportsByFile = if (adapted.sumOf { it.content.length } > 80_000) emptyMap() else validateAllFiles(updatedProject),
+                bundleResult = bundler.bundle(adapted, state.bundleMinify),
+                asmResult = asmGenerator.generate(adapted, nextOutput),
+                statusMessage = "Rutas 'maps/' adaptadas a 'scripts/mp/' (seguro contra opcode 83 en T6Requiem)."
+            )
+        }
+    }
+
+    fun exportMapsStructureZip(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta de destino.") }
+            return
+        }
+
+        val selected = state.project.files.filter { it.includeInBundle }
+        if (selected.isEmpty()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados.") }
+            return
+        }
+
+        val subfolder = state.project.gameMode.plutoniumSubfolder
+        val headers = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+        val zipEntries = mutableListOf<Pair<String, ByteArray>>()
+        var compiledCount = 0
+
+        for (file in selected) {
+            val entryPath = file.relativePath ?: "$subfolder/${file.name}"
+            val cachedBin = rawBinaryCache[file.id]
+
+            if (T6NativeCompiler.isAvailable() && !file.content.startsWith("// Archivo binario compilado")) {
+                val compiled = T6NativeCompiler.compileToT6Bytecode(
+                    scriptPath = entryPath,
+                    sourceCode = file.content,
+                    gameMode = state.project.gameMode,
+                    isClient = entryPath.contains(".csc", ignoreCase = true),
+                    projectFiles = headers
+                ).getOrNull()
+
+                if (compiled != null) {
+                    zipEntries.add(entryPath to compiled)
+                    zipEntries.add("source/${file.name}" to file.content.toByteArray(Charsets.UTF_8))
+                    compiledCount++
+                    continue
+                }
+            }
+
+            if (cachedBin != null) {
+                zipEntries.add(entryPath to cachedBin)
+            } else {
+                zipEntries.add(entryPath to file.content.toByteArray(Charsets.UTF_8))
+            }
+        }
+
+        val readme = """
+            PACK MAPS T6 EXPORTADO POR T6 GSC STUDIO (Creado por NeroMT)
+            =================================================================
+            Archivos incluidos: ${selected.size} ($compiledCount compilados a GSC_OBJ)
+
+            - Plutonium T6 (PC): copia la carpeta 'maps/' o 'scripts/' dentro de %localappdata%\Plutonium\storage\t6\
+            - T6Requiem 2.4.1 (Android): se recomienda usar "Adaptar a scripts/mp/" si algún archivo reemplaza un script base del juego y provoca opcode 83.
+        """.trimIndent() + "\n"
+
+        SafExporter.exportMapsPackZip(
+            context = context,
+            treeUri = uri,
+            projectName = state.project.name,
+            entries = zipEntries,
+            readme = readme
+        ).onSuccess { zipPath ->
+            _uiState.update {
+                it.copy(statusMessage = "ZIP 'maps/' exportado (${selected.size} archivos, $compiledCount compilados): $zipPath")
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al exportar ZIP maps/: ${err.localizedMessage ?: "desconocido"}")
             }
         }
     }
@@ -700,6 +875,7 @@ class StudioViewModel : ViewModel() {
     }
 
     fun loadTemplate(template: T6MenuTemplate) {
+        rawBinaryCache.clear()
         val freshFiles = template.project.files.map { it.copy() }
         val newProject = template.project.copy(files = freshFiles)
         val firstFile = freshFiles.first()
@@ -725,6 +901,7 @@ class StudioViewModel : ViewModel() {
     }
 
     fun loadTemplateToValidator(template: T6MenuTemplate) {
+        rawBinaryCache.clear()
         val freshFiles = template.project.files.map { it.copy() }
         val newProject = template.project.copy(files = freshFiles)
         val firstFile = freshFiles.first()

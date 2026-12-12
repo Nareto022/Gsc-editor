@@ -45,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -82,6 +83,26 @@ fun BundlerExportScreen(
         }
     }
 
+    val mapsFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importMapsFolder(context, uri)
+        }
+    }
+
+    val multiFileImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importMultipleGscFiles(context, uris)
+        }
+    }
+
+    val hasMapsPack = state.project.files.any {
+        it.relativePath != null || T6BuiltinRegistry.isProtectedBaseScript(it.name)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -96,6 +117,64 @@ fun BundlerExportScreen(
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = { multiFileImportLauncher.launch(arrayOf("*/*")) },
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = T6Colors.AccentCyan, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Cargar .txt / .gsc", fontSize = 11.sp)
+            }
+            OutlinedButton(
+                onClick = { mapsFolderLauncher.launch(null) },
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = Color(0xFFA78BFA), modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Carpeta maps/", fontSize = 11.sp)
+            }
+        }
+
+        if (hasMapsPack) {
+            val mapsPurple = Color(0xFFA78BFA)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(mapsPurple.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                    .border(1.dp, mapsPurple.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .padding(10.dp)
+            ) {
+                Text(
+                    text = "Carpeta maps/ o script base detectados",
+                    color = T6Colors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "En GSC Studio (PC) se inyectan en memoria; en T6Requiem 2.4.1 / Plutonium usa 'Adaptar a scripts/mp/' para evitar opcode 83 o exporta el ZIP manteniendo maps/.",
+                    color = T6Colors.TextMuted,
+                    fontSize = 11.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { viewModel.adaptMapsToSafeScript() },
+                        colors = ButtonDefaults.buttonColors(containerColor = mapsPurple, contentColor = Color.Black),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Adaptar scripts/mp/", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.exportMapsStructureZip(context) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("ZIP maps/", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
 
         val engineTint = if (state.nativeCompilerAvailable) T6Colors.SuccessGreen else T6Colors.WarningAmber
         Row(
@@ -183,10 +262,10 @@ fun BundlerExportScreen(
                             onCheckedChange = { viewModel.toggleFileInBundle(file.id) }
                         )
                         Text(
-                            text = file.name + if (file.isEntryPoint) " (Principal)" else "",
+                            text = (file.relativePath ?: file.name) + if (file.isEntryPoint) " (Principal)" else "",
                             color = T6Colors.TextPrimary,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp
+                            fontSize = 12.sp
                         )
                     }
                 }

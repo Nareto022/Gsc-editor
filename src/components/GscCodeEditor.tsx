@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useEffect, useState } from 'react';
-import { Plus, Upload, Wand2, X, AlertCircle, CheckCircle2, Zap } from 'lucide-react';
+import { Plus, Upload, Wand2, X, AlertCircle, CheckCircle2, Zap, FolderInput } from 'lucide-react';
 import { tokenizeGsc, type GscTokenType } from '../engine/gsc/lexer';
 import { inspectT6BinaryGsc } from '../engine/gsc/gscObj';
 import { isKnownT6Function } from '../engine/gsc/t6Registry';
@@ -12,6 +12,16 @@ import {
   type T6GameMode,
   type T6OptionKind,
 } from '../engine/gsc/templates';
+
+export interface ImportedBatchItem {
+  name: string;
+  relativePath?: string;
+  bytes: Uint8Array;
+  isCompiledBinary: boolean;
+  summaryText: string;
+  textContent?: string;
+  lineCount?: number;
+}
 
 interface GscCodeEditorProps {
   files: GscFile[];
@@ -27,6 +37,7 @@ interface GscCodeEditorProps {
   onDeleteFile: (id: string) => void;
   onImportFile: (name: string, content: string, lineCount?: number) => void;
   onImportBinary?: (name: string, bytes: Uint8Array, summaryText: string) => void;
+  onImportBatch?: (items: ImportedBatchItem[], sourceLabel: string) => void;
   onNotify?: (message: string) => void;
   onChangeCode: (content: string, cursor: number) => void;
   onCursorChange?: (cursor: number) => void;
@@ -92,6 +103,7 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
   onDeleteFile,
   onImportFile,
   onImportBinary,
+  onImportBatch,
   onNotify,
   onChangeCode,
   onCursorChange,
@@ -104,6 +116,7 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
   const highlightRef = useRef<HTMLPreElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
 
   const [showNewModal, setShowNewModal] = useState(false);
   const [newFileName, setNewFileName] = useState('helpers.gsc');
@@ -240,30 +253,91 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
     });
   };
 
-  const handleImportChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const buffer = await file.arrayBuffer();
-      const bytes = new Uint8Array(buffer);
-      const inspection = inspectT6BinaryGsc(bytes, file.name);
-
-      if (inspection.isCompiledBinary) {
-        if (onImportBinary) {
-          onImportBinary(file.name, bytes, inspection.summaryText);
-        } else {
-          onNotify?.(inspection.summaryText);
-        }
-        return;
-      }
-
-      const decoded = new TextDecoder('utf-8').decode(bytes);
-      const linesTotal = countLinesFast(decoded);
-      onImportFile(file.name, decoded, linesTotal);
-    } catch {
-      onNotify?.(`No se pudo leer el archivo '${file.name}'.`);
+  const readImportedFileList = async (selected: File[], isFolder: boolean) => {
+    const valid = selected.filter((f) => /\.(gsc|txt|gsh|gscbin|csc)$/i.test(f.name));
+    if (valid.length === 0) {
+      onNotify?.('No se encontraron archivos .gsc, .txt o .gsh en la selección.');
+      return;
     }
+
+    if (valid.length === 1 && !isFolder) {
+      const file = valid[0];
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const inspection = inspectT6BinaryGsc(bytes, file.name);
+        if (inspection.isCompiledBinary) {
+          if (onImportBinary) {
+            onImportBinary(file.name, bytes, inspection.summaryText);
+          } else {
+            onNotify?.(inspection.summaryText);
+          }
+          return;
+        }
+        const decoded = new TextDecoder('utf-8').decode(bytes);
+        onImportFile(file.name, decoded, countLinesFast(decoded));
+      } catch {
+        onNotify?.(`No se pudo leer el archivo '${file.name}'.`);
+      }
+      return;
+    }
+
+    const batch: ImportedBatchItem[] = [];
+    for (const file of valid) {
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const inspection = inspectT6BinaryGsc(bytes, file.name);
+        const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath?.trim();
+        if (inspection.isCompiledBinary) {
+          batch.push({
+            name: file.name,
+            relativePath: rel || undefined,
+            bytes,
+            isCompiledBinary: true,
+            summaryText: inspection.summaryText,
+          });
+        } else {
+          const decoded = new TextDecoder('utf-8').decode(bytes);
+          batch.push({
+            name: file.name,
+            relativePath: rel || undefined,
+            bytes,
+            isCompiledBinary: false,
+            summaryText: inspection.summaryText,
+            textContent: decoded,
+            lineCount: countLinesFast(decoded),
+          });
+        }
+      } catch {
+        // skip unreadable item
+      }
+    }
+
+    if (batch.length === 0) {
+      onNotify?.('No se pudo leer ningún archivo de la selección.');
+      return;
+    }
+
+    if (onImportBatch) {
+      const firstRel = batch[0]?.relativePath;
+      const rootName = isFolder && firstRel ? firstRel.split('/')[0] || 'maps' : 'múltiples archivos';
+      onImportBatch(batch, rootName);
+    } else if (batch[0]?.textContent !== undefined) {
+      onImportFile(batch[0].name, batch[0].textContent, batch[0].lineCount);
+    }
+  };
+
+  const handleImportChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (selected.length === 0) return;
+    await readImportedFileList(selected, false);
+  };
+
+  const handleFolderImportChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (selected.length === 0) return;
+    await readImportedFileList(selected, true);
   };
 
   const quickTokens = ['{', '}', '(', ')', ';', '\\', '::', 'self ', 'thread ', 'wait 0.05;'];
@@ -312,12 +386,21 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
           })}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <input
             ref={fileInputRef}
             type="file"
+            multiple
             accept=".gsc,.txt,.gscbin,.gsh"
             onChange={handleImportChange}
+            className="hidden"
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+            onChange={handleFolderImportChange}
             className="hidden"
           />
           <button
@@ -331,11 +414,20 @@ export const GscCodeEditor: React.FC<GscCodeEditorProps> = ({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            title="Importa scripts grandes (.txt o .gsc) directo sin copiar y pegar"
+            title="Importa uno o varios archivos .gsc / .txt sin copiar y pegar"
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] border border-[#38BDF8]/40 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5 text-[#38BDF8]" />
             Importar .gsc / .txt
+          </button>
+          <button
+            type="button"
+            onClick={() => folderInputRef.current?.click()}
+            title="Selecciona la carpeta 'maps' descargada para cargar todos sus .gsc juntos"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] border border-[#A78BFA]/45 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FolderInput className="w-3.5 h-3.5 text-[#A78BFA]" />
+            Carpeta maps/
           </button>
           <button
             type="button"

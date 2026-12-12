@@ -24,7 +24,8 @@ data class GscFile(
     val name: String,
     val content: String,
     val isEntryPoint: Boolean = false,
-    val includeInBundle: Boolean = true
+    val includeInBundle: Boolean = true,
+    val relativePath: String? = null
 )
 
 data class GscProject(

@@ -48,7 +48,8 @@ data class GscFile(
     val name: String,
     val content: String,
     val isEntryPoint: Boolean = false,
-    val includeInBundle: Boolean = true
+    val includeInBundle: Boolean = true,
+    val relativePath: String? = null
 )
 
 data class GscProject(
@@ -74,6 +75,15 @@ import com.t6gsc.studio.engine.gsc.nativecompiler.T6NativeCompiler
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+data class ImportedSafScript(
+    val name: String,
+    val relativePath: String?,
+    val content: String,
+    val rawBytes: ByteArray,
+    val isCompiledBinary: Boolean,
+    val summaryText: String
+)
+
 object SafExporter {
 
     fun persistFolderPermission(context: Context, treeUri: Uri): String {
@@ -91,19 +101,7 @@ object SafExporter {
         return runCatching {
             val doc = DocumentFile.fromSingleUri(context, fileUri)
             val rawName = doc?.name ?: "importado.gsc"
-            val strippedTxt = if (rawName.endsWith(".txt", ignoreCase = true)) {
-                rawName.dropLast(4).ifBlank { "importado" }
-            } else {
-                rawName
-            }
-            val fileName = if (
-                strippedTxt.endsWith(".gsc", ignoreCase = true) ||
-                strippedTxt.endsWith(".gsh", ignoreCase = true)
-            ) {
-                strippedTxt
-            } else {
-                "$strippedTxt.gsc"
-            }
+            val fileName = normalizeImportedScriptName(rawName)
 
             val bytes = context.contentResolver.openInputStream(fileUri)?.use { input ->
                 input.readBytes()
@@ -130,6 +128,138 @@ object SafExporter {
 
             fileName to bytes.toString(Charsets.UTF_8)
         }
+    }
+
+    fun readMultipleGscFiles(context: Context, uris: List<Uri>): Result<List<ImportedSafScript>> {
+        return runCatching {
+            val result = mutableListOf<ImportedSafScript>()
+            for (uri in uris) {
+                val doc = DocumentFile.fromSingleUri(context, uri)
+                val rawName = doc?.name ?: "importado_\${result.size + 1}.gsc"
+                result.add(readUriAsImportedScript(context, uri, rawName, relativePath = null))
+            }
+            if (result.isEmpty()) error("No se seleccionaron archivos válidos.")
+            result
+        }
+    }
+
+    fun readMapsFolderTree(context: Context, treeUri: Uri): Result<Pair<String, List<ImportedSafScript>>> {
+        return runCatching {
+            val rootFolder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+            val rootName = rootFolder.name ?: "maps"
+            val collected = mutableListOf<ImportedSafScript>()
+
+            fun traverse(dir: DocumentFile, currentRel: String, depth: Int) {
+                if (depth > 8 || collected.size >= 200) return
+                val children = dir.listFiles().sortedBy { it.name?.lowercase() ?: "" }
+                for (child in children) {
+                    if (collected.size >= 200) break
+                    val name = child.name ?: continue
+                    val nextRel = if (currentRel.isEmpty()) name else "$currentRel/$name"
+                    if (child.isDirectory) {
+                        traverse(child, nextRel, depth + 1)
+                    } else if (child.isFile && isSupportedScriptName(name)) {
+                        val normalizedRel = normalizeMapsRelativePath(rootName, nextRel)
+                        collected.add(readUriAsImportedScript(context, child.uri, name, normalizedRel))
+                    }
+                }
+            }
+
+            traverse(rootFolder, "", 0)
+            if (collected.isEmpty()) {
+                error("No se encontraron archivos .gsc, .txt o .gsh en '$rootName'.")
+            }
+            rootName to collected
+        }
+    }
+
+    private fun readUriAsImportedScript(
+        context: Context,
+        fileUri: Uri,
+        rawName: String,
+        relativePath: String?
+    ): ImportedSafScript {
+        val fileName = normalizeImportedScriptName(rawName)
+        val bytes = context.contentResolver.openInputStream(fileUri)?.use { input ->
+            input.readBytes()
+        } ?: error("No se pudo leer '$rawName'.")
+
+        val inspection = T6GscObjInspector.inspect(bytes, fileName)
+        if (inspection.isCompiledBinary) {
+            val decompiledContent = if (T6NativeCompiler.isAvailable()) {
+                T6NativeCompiler.decompileT6Bytecode(
+                    bytecode = bytes,
+                    t6Fixup = true,
+                    isClient = fileName.contains(".csc", ignoreCase = true)
+                ).getOrNull()?.let { decoded ->
+                    val headerComment = "// Descompilado con xensik/gsc-tool desde \${inspection.kind}" +
+                        (inspection.scriptName?.let { " ($it)" } ?: "") + "\\n"
+                    headerComment + decoded
+                }
+            } else {
+                null
+            }
+
+            return ImportedSafScript(
+                name = fileName,
+                relativePath = relativePath,
+                content = decompiledContent
+                    ?: "// Archivo binario compilado (\${bytes.size} B): \${relativePath ?: fileName}\\n// \${inspection.summaryText}\\n",
+                rawBytes = bytes,
+                isCompiledBinary = true,
+                summaryText = inspection.summaryText
+            )
+        }
+
+        return ImportedSafScript(
+            name = fileName,
+            relativePath = relativePath,
+            content = bytes.toString(Charsets.UTF_8),
+            rawBytes = bytes,
+            isCompiledBinary = false,
+            summaryText = inspection.summaryText
+        )
+    }
+
+    private fun isSupportedScriptName(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.endsWith(".gsc") ||
+            lower.endsWith(".txt") ||
+            lower.endsWith(".gsh") ||
+            lower.endsWith(".gscbin") ||
+            lower.endsWith(".csc")
+    }
+
+    private fun normalizeImportedScriptName(rawName: String): String {
+        val cleaned = rawName.trim()
+            .removeSuffix(".txt").removeSuffix(".TXT")
+            .removeSuffix(".gscbin").removeSuffix(".GSCBIN")
+            .ifBlank { "importado" }
+        return if (
+            cleaned.endsWith(".gsc", ignoreCase = true) ||
+            cleaned.endsWith(".gsh", ignoreCase = true) ||
+            cleaned.endsWith(".csc", ignoreCase = true)
+        ) {
+            cleaned
+        } else {
+            "$cleaned.gsc"
+        }
+    }
+
+    private fun normalizeMapsRelativePath(rootName: String, relInsideRoot: String): String {
+        val combined = if (rootName.equals("maps", ignoreCase = true) || rootName.equals("scripts", ignoreCase = true)) {
+            "\${rootName.lowercase()}/$relInsideRoot"
+        } else {
+            relInsideRoot
+        }.replace('\\\\', '/').trimStart('/')
+
+        val lower = combined.lowercase()
+        val mapsIdx = lower.indexOf("maps/")
+        if (mapsIdx >= 0) return combined.substring(mapsIdx)
+        val scriptsIdx = lower.indexOf("scripts/")
+        if (scriptsIdx >= 0) return combined.substring(scriptsIdx)
+        return combined
     }
 
     fun exportGscFile(
@@ -480,6 +610,45 @@ object SafExporter {
                     writeZipEntry(zos, "LEEME_CAMOS.txt", readme)
                 }
             } ?: error("No se pudo escribir el archivo ZIP de camo.")
+
+            "\${folder.name ?: "Carpeta"}/$zipName"
+        }
+    }
+
+    fun exportMapsPackZip(
+        context: Context,
+        treeUri: Uri,
+        projectName: String,
+        entries: List<Pair<String, ByteArray>>,
+        readme: String
+    ): Result<String> {
+        return runCatching {
+            val folder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+
+            val slug = projectName.trim().lowercase()
+                .replace(Regex("[^a-z0-9_-]+"), "_")
+                .trim('_')
+                .ifEmpty { "maps_pack" }
+            val zipName = "\${slug}_T6_MapsPack.zip"
+
+            folder.findFile(zipName)?.delete()
+            val targetZip = folder.createFile("application/zip", zipName)
+                ?: error("No se pudo crear '$zipName' en la carpeta elegida.")
+
+            val writtenPaths = HashSet<String>()
+            context.contentResolver.openOutputStream(targetZip.uri, "w")?.use { out ->
+                ZipOutputStream(out).use { zos ->
+                    for ((rawPath, bytes) in entries) {
+                        val cleanPath = rawPath.replace('\\\\', '/').trimStart('/')
+                        if (cleanPath.isBlank() || !writtenPaths.add(cleanPath)) continue
+                        writeZipBinaryEntry(zos, cleanPath, bytes)
+                    }
+                    if (writtenPaths.add("LEEME_INSTALACION.txt")) {
+                        writeZipEntry(zos, "LEEME_INSTALACION.txt", readme)
+                    }
+                }
+            } ?: error("No se pudo escribir el archivo ZIP de maps/.")
 
             "\${folder.name ?: "Carpeta"}/$zipName"
         }
@@ -872,6 +1041,7 @@ import android.net.Uri
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
+import com.t6gsc.studio.data.export.ImportedSafScript
 import com.t6gsc.studio.data.export.SafExporter
 import com.t6gsc.studio.data.model.GscFile
 import com.t6gsc.studio.data.model.GscProject
@@ -964,6 +1134,7 @@ class StudioViewModel : ViewModel() {
     private val autocomplete = GscAutocompleteEngine()
     private val bundler = GscBundler()
     private val asmGenerator = GscAsmGenerator()
+    private val rawBinaryCache = mutableMapOf<String, ByteArray>()
 
     private val _uiState = MutableStateFlow(createInitialState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -1080,6 +1251,7 @@ class StudioViewModel : ViewModel() {
         SafExporter.readGscFile(context, uri).onSuccess { (fileName, content) ->
             val linesCount = content.count { it == '\\n' } + 1
             val isMassive = content.length > 15_000 || linesCount >= 400
+            if (isMassive) rawBinaryCache.clear()
             val imported = GscFile(
                 name = fileName,
                 content = content,
@@ -1108,6 +1280,178 @@ class StudioViewModel : ViewModel() {
         }.onFailure { err ->
             _uiState.update {
                 it.copy(statusMessage = "Error al importar: \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun importMultipleGscFiles(context: Context, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            importGscFile(context, uris.first())
+            return
+        }
+        SafExporter.readMultipleGscFiles(context, uris).onSuccess { items ->
+            applyImportedBatch(items, "múltiples archivos")
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al importar archivos: \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    fun importMapsFolder(context: Context, treeUri: Uri) {
+        SafExporter.readMapsFolderTree(context, treeUri).onSuccess { (folderName, items) ->
+            applyImportedBatch(items, folderName)
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al abrir carpeta '$treeUri': \${err.localizedMessage ?: "desconocido"}")
+            }
+        }
+    }
+
+    private fun applyImportedBatch(items: List<ImportedSafScript>, sourceLabel: String) {
+        if (items.isEmpty()) return
+        rawBinaryCache.clear()
+
+        val newFiles = items.mapIndexed { idx, item ->
+            val file = GscFile(
+                name = item.name,
+                content = item.content,
+                isEntryPoint = idx == 0,
+                includeInBundle = true,
+                relativePath = item.relativePath
+            )
+            if (item.isCompiledBinary) {
+                rawBinaryCache[file.id] = item.rawBytes
+            }
+            file
+        }
+
+        val isZombies = newFiles.any { (it.relativePath ?: it.name).lowercase().contains("/zm/") }
+        val totalChars = newFiles.sumOf { it.content.length }
+        val decompiledCount = items.count { it.isCompiledBinary && !it.content.startsWith("// Archivo binario compilado") }
+
+        _uiState.update { state ->
+            val updatedProject = GscProject(
+                name = sourceLabel.ifBlank { "Mod Pack T6" },
+                gameMode = if (isZombies) T6GameMode.ZOMBIES else T6GameMode.MULTIPLAYER,
+                files = newFiles
+            )
+            val reports = if (totalChars > 80_000) emptyMap() else validateAllFiles(updatedProject)
+            val firstSafe = newFiles.firstOrNull { !T6BuiltinRegistry.isProtectedBaseScript(it.name) }
+            val nextOutputName = firstSafe?.name ?: state.bundleOutputName
+            val firstFile = newFiles.first()
+            val decompNote = if (decompiledCount > 0) " ($decompiledCount descompilados)" else ""
+
+            state.copy(
+                selectedTab = StudioTab.EDITOR,
+                project = updatedProject,
+                activeFileId = firstFile.id,
+                editorValue = TextFieldValue(firstFile.content),
+                reportsByFile = reports,
+                bundleOutputName = nextOutputName,
+                bundleResult = bundler.bundle(updatedProject.files, state.bundleMinify),
+                asmResult = asmGenerator.generate(updatedProject.files, nextOutputName),
+                statusMessage = "Carpeta '$sourceLabel': \${newFiles.size} archivos cargados$decompNote."
+            )
+        }
+    }
+
+    fun adaptMapsToSafeScript() {
+        _uiState.update { state ->
+            val adapted = state.project.files.mapIndexed { idx, file ->
+                val safeName = if (T6BuiltinRegistry.isProtectedBaseScript(file.name)) {
+                    if (idx == 0) "mi_mod_menu.gsc" else "parte_\${idx + 1}_\${file.name.trimStart('_')}"
+                } else {
+                    file.name
+                }
+                file.copy(
+                    name = safeName,
+                    relativePath = null
+                )
+            }
+            val updatedProject = state.project.copy(files = adapted)
+            val nextOutput = adapted.firstOrNull()?.name ?: state.bundleOutputName
+            state.copy(
+                project = updatedProject,
+                bundleOutputName = nextOutput,
+                reportsByFile = if (adapted.sumOf { it.content.length } > 80_000) emptyMap() else validateAllFiles(updatedProject),
+                bundleResult = bundler.bundle(adapted, state.bundleMinify),
+                asmResult = asmGenerator.generate(adapted, nextOutput),
+                statusMessage = "Rutas 'maps/' adaptadas a 'scripts/mp/' (seguro contra opcode 83 en T6Requiem)."
+            )
+        }
+    }
+
+    fun exportMapsStructureZip(context: Context) {
+        val state = _uiState.value
+        val uri = state.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta de destino.") }
+            return
+        }
+
+        val selected = state.project.files.filter { it.includeInBundle }
+        if (selected.isEmpty()) {
+            _uiState.update { it.copy(statusMessage = "No hay archivos seleccionados.") }
+            return
+        }
+
+        val subfolder = state.project.gameMode.plutoniumSubfolder
+        val headers = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+        val zipEntries = mutableListOf<Pair<String, ByteArray>>()
+        var compiledCount = 0
+
+        for (file in selected) {
+            val entryPath = file.relativePath ?: "$subfolder/\${file.name}"
+            val cachedBin = rawBinaryCache[file.id]
+
+            if (T6NativeCompiler.isAvailable() && !file.content.startsWith("// Archivo binario compilado")) {
+                val compiled = T6NativeCompiler.compileToT6Bytecode(
+                    scriptPath = entryPath,
+                    sourceCode = file.content,
+                    gameMode = state.project.gameMode,
+                    isClient = entryPath.contains(".csc", ignoreCase = true),
+                    projectFiles = headers
+                ).getOrNull()
+
+                if (compiled != null) {
+                    zipEntries.add(entryPath to compiled)
+                    zipEntries.add("source/\${file.name}" to file.content.toByteArray(Charsets.UTF_8))
+                    compiledCount++
+                    continue
+                }
+            }
+
+            if (cachedBin != null) {
+                zipEntries.add(entryPath to cachedBin)
+            } else {
+                zipEntries.add(entryPath to file.content.toByteArray(Charsets.UTF_8))
+            }
+        }
+
+        val readme = """
+            PACK MAPS T6 EXPORTADO POR T6 GSC STUDIO (Creado por NeroMT)
+            =================================================================
+            Archivos incluidos: \${selected.size} ($compiledCount compilados a GSC_OBJ)
+
+            - Plutonium T6 (PC): copia la carpeta 'maps/' o 'scripts/' dentro de %localappdata%\\Plutonium\\storage\\t6\\
+            - T6Requiem 2.4.1 (Android): se recomienda usar "Adaptar a scripts/mp/" si algún archivo reemplaza un script base del juego y provoca opcode 83.
+        """.trimIndent() + "\\n"
+
+        SafExporter.exportMapsPackZip(
+            context = context,
+            treeUri = uri,
+            projectName = state.project.name,
+            entries = zipEntries,
+            readme = readme
+        ).onSuccess { zipPath ->
+            _uiState.update {
+                it.copy(statusMessage = "ZIP 'maps/' exportado (\${selected.size} archivos, $compiledCount compilados): $zipPath")
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(statusMessage = "Error al exportar ZIP maps/: \${err.localizedMessage ?: "desconocido"}")
             }
         }
     }
@@ -1567,6 +1911,7 @@ class StudioViewModel : ViewModel() {
     }
 
     fun loadTemplate(template: T6MenuTemplate) {
+        rawBinaryCache.clear()
         val freshFiles = template.project.files.map { it.copy() }
         val newProject = template.project.copy(files = freshFiles)
         val firstFile = freshFiles.first()
@@ -1592,6 +1937,7 @@ class StudioViewModel : ViewModel() {
     }
 
     fun loadTemplateToValidator(template: T6MenuTemplate) {
+        rawBinaryCache.clear()
         val freshFiles = template.project.files.map { it.copy() }
         val newProject = template.project.copy(files = freshFiles)
         val firstFile = freshFiles.first()
@@ -1930,6 +2276,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -1985,10 +2332,18 @@ fun EditorScreen(
     var optExtra by remember { mutableStateOf("") }
 
     val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importMultipleGscFiles(context, uris)
+        }
+    }
+
+    val mapsFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            viewModel.importGscFile(context, uri)
+            viewModel.importMapsFolder(context, uri)
         }
     }
 
@@ -2047,7 +2402,7 @@ fun EditorScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = file.name,
+                            text = file.relativePath ?: file.name,
                             color = if (isSelected) T6Colors.PrimaryOrange else T6Colors.TextPrimary,
                             fontSize = 12.sp,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
@@ -2087,6 +2442,14 @@ fun EditorScreen(
                     modifier = Modifier.size(32.dp)
                 ) {
                     Icon(Icons.Default.FileOpen, contentDescription = "Importar .gsc / .txt", tint = T6Colors.AccentCyan)
+                }
+            }
+            item {
+                IconButton(
+                    onClick = { mapsFolderLauncher.launch(null) },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = "Importar carpeta maps/", tint = T6Colors.PrimaryOrange)
                 }
             }
             item {
@@ -2632,6 +2995,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -2669,6 +3033,26 @@ fun BundlerExportScreen(
         }
     }
 
+    val mapsFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importMapsFolder(context, uri)
+        }
+    }
+
+    val multiFileImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importMultipleGscFiles(context, uris)
+        }
+    }
+
+    val hasMapsPack = state.project.files.any {
+        it.relativePath != null || T6BuiltinRegistry.isProtectedBaseScript(it.name)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2683,6 +3067,64 @@ fun BundlerExportScreen(
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = { multiFileImportLauncher.launch(arrayOf("*/*")) },
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = T6Colors.AccentCyan, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Cargar .txt / .gsc", fontSize = 11.sp)
+            }
+            OutlinedButton(
+                onClick = { mapsFolderLauncher.launch(null) },
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = Color(0xFFA78BFA), modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Carpeta maps/", fontSize = 11.sp)
+            }
+        }
+
+        if (hasMapsPack) {
+            val mapsPurple = Color(0xFFA78BFA)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(mapsPurple.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                    .border(1.dp, mapsPurple.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .padding(10.dp)
+            ) {
+                Text(
+                    text = "Carpeta maps/ o script base detectados",
+                    color = T6Colors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "En GSC Studio (PC) se inyectan en memoria; en T6Requiem 2.4.1 / Plutonium usa 'Adaptar a scripts/mp/' para evitar opcode 83 o exporta el ZIP manteniendo maps/.",
+                    color = T6Colors.TextMuted,
+                    fontSize = 11.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { viewModel.adaptMapsToSafeScript() },
+                        colors = ButtonDefaults.buttonColors(containerColor = mapsPurple, contentColor = Color.Black),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Adaptar scripts/mp/", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.exportMapsStructureZip(context) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("ZIP maps/", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
 
         val engineTint = if (state.nativeCompilerAvailable) T6Colors.SuccessGreen else T6Colors.WarningAmber
         Row(
@@ -2770,10 +3212,10 @@ fun BundlerExportScreen(
                             onCheckedChange = { viewModel.toggleFileInBundle(file.id) }
                         )
                         Text(
-                            text = file.name + if (file.isEntryPoint) " (Principal)" else "",
+                            text = (file.relativePath ?: file.name) + if (file.isEntryPoint) " (Principal)" else "",
                             color = T6Colors.TextPrimary,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp
+                            fontSize = 12.sp
                         )
                     }
                 }
@@ -3201,6 +3643,263 @@ fun TemplatesScreen(viewModel: StudioViewModel) {
 `,
   },
   {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/ui/screens/CreditsScreen.kt',
+    category: 'UI Compose',
+    description: 'Pantalla de créditos (NeroMT, Libre Uso, GSC Studio y ecosistema T6).',
+    content: `package com.t6gsc.studio.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.t6gsc.studio.ui.theme.T6Colors
+
+@Composable
+fun CreditsScreen() {
+    val scrollState = rememberScrollState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(T6Colors.Background)
+            .verticalScroll(scrollState)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = T6Colors.Surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, T6Colors.PrimaryOrange.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Star,
+                        contentDescription = null,
+                        tint = T6Colors.PrimaryOrange,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "T6 GSC Studio & Custom Camos",
+                        color = T6Colors.TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Text(
+                    text = "Estudio completo para crear, validar, compilar mod menús GSC y diseñar camuflajes .iwi para Call of Duty: Black Ops 2.",
+                    color = T6Colors.TextMuted,
+                    fontSize = 12.sp
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = T6Colors.SuccessGreen.copy(alpha = 0.14f),
+                    modifier = Modifier.border(
+                        1.dp,
+                        T6Colors.SuccessGreen.copy(alpha = 0.45f),
+                        RoundedCornerShape(8.dp)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FavoriteBorder,
+                            contentDescription = null,
+                            tint = T6Colors.SuccessGreen,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Software de Libre Uso",
+                            color = T6Colors.SuccessGreen,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(T6Colors.EditorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, T6Colors.Border, RoundedCornerShape(8.dp))
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        text = "CREADOR / DIRECCIÓN DEL PROYECTO",
+                        color = T6Colors.AccentCyan,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp
+                    )
+                    Text(
+                        text = "NeroMT",
+                        color = T6Colors.TextPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Concepto original, enfoque en Multijugador y Zombies, soporte para archivos grandes (.txt y carpeta maps/), flujo para T6Requiem 2.4.1 / Plutonium T6 y estudio de camos offline.",
+                        color = T6Colors.TextMuted,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(T6Colors.EditorBg, RoundedCornerShape(8.dp))
+                        .border(1.dp, T6Colors.Border, RoundedCornerShape(8.dp))
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        text = "LICENCIA DE LIBRE USO",
+                        color = T6Colors.SuccessGreen,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp
+                    )
+                    Text(
+                        text = "100% Gratuito y Abierto",
+                        color = T6Colors.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Esta herramienta es de libre uso para toda la comunidad. Puedes importar, compilar y exportar mod menús o custom camos libremente para partidas privadas y locales sin cuentas ni suscripciones.",
+                        color = T6Colors.TextMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        Text(
+            text = "Créditos del GSC Estudio y Ecosistema T6",
+            color = T6Colors.TextPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        CreditItemCard(
+            icon = Icons.Default.Build,
+            tint = T6Colors.AccentCyan,
+            title = "xensik / gsc-tool",
+            description = "Motor oficial de compilación, descompilación y desensamblado de bytecode GSC_OBJ v6 para Black Ops 2 (T6 PC), integrado mediante NDK (licencia GNU GPLv3)."
+        )
+
+        CreditItemCard(
+            icon = Icons.Default.Code,
+            tint = T6Colors.PrimaryOrange,
+            title = "GSC Studio (iMCSx)",
+            description = "Referencia clásica del entorno de edición GSC y estructura de mod menús por carpeta maps/ en Call of Duty: Black Ops 2."
+        )
+
+        CreditItemCard(
+            icon = Icons.Default.Layers,
+            tint = Color(0xFFA78BFA),
+            title = "Plutonium Camos & Formato .iwi",
+            description = "Referencia de estructura multi-capa .iwi v27 (0x1B DXT1/DXT5), slots oficiales de camuflajes de BO2 y modos Obra estática / Obra en movimiento."
+        )
+
+        CreditItemCard(
+            icon = Icons.Default.CheckCircle,
+            tint = T6Colors.SuccessGreen,
+            title = "Plutonium T6 & T6Requiem 2.4.1",
+            description = "Rutas compatibles de carga desde almacenamiento (scripts/mp, scripts/zm e images/) y prevención de conflictos base (opcode 83)."
+        )
+
+        Spacer(modifier = Modifier.height(6.dp))
+    }
+}
+
+@Composable
+private fun CreditItemCard(
+    icon: ImageVector,
+    tint: Color,
+    title: String,
+    description: String
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = T6Colors.Surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, T6Colors.Border, RoundedCornerShape(10.dp))
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = title,
+                    color = T6Colors.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Text(
+                text = description,
+                color = T6Colors.TextMuted,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+`,
+  },
+  {
     path: 'app/src/main/kotlin/com/t6gsc/studio/MainActivity.kt',
     category: 'UI Compose',
     description: 'Actividad principal Compose con navegación de 4 pestañas.',
@@ -3210,34 +3909,47 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DashboardCustomize
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.t6gsc.studio.ui.screens.BundlerExportScreen
+import com.t6gsc.studio.ui.screens.CreditsScreen
 import com.t6gsc.studio.ui.screens.CustomCamosScreen
 import com.t6gsc.studio.ui.screens.EditorScreen
 import com.t6gsc.studio.ui.screens.TemplatesScreen
@@ -3263,6 +3975,7 @@ class MainActivity : ComponentActivity() {
 fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
     val state by studioViewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
+    var showCredits by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -3277,13 +3990,43 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
+                navigationIcon = {
+                    if (showCredits) {
+                        IconButton(onClick = { showCredits = false }) {
+                            Icon(
+                                imageVector = Icons.Default.ArrowBack,
+                                contentDescription = "Volver",
+                                tint = T6Colors.TextPrimary
+                            )
+                        }
+                    }
+                },
                 title = {
                     Text(
-                        text = "T6 GSC Studio",
+                        text = if (showCredits) "Créditos · Libre Uso" else "T6 GSC Studio",
                         color = T6Colors.TextPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp
                     )
+                },
+                actions = {
+                    TextButton(onClick = { showCredits = !showCredits }) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "Créditos",
+                                tint = if (showCredits) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (showCredits) "Cerrar" else "Créditos",
+                                color = if (showCredits) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = T6Colors.Surface
@@ -3301,8 +4044,11 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                         StudioTab.TEMPLATES -> Icons.Default.DashboardCustomize
                     }
                     NavigationBarItem(
-                        selected = state.selectedTab == tab,
-                        onClick = { studioViewModel.selectTab(tab) },
+                        selected = !showCredits && state.selectedTab == tab,
+                        onClick = {
+                            showCredits = false
+                            studioViewModel.selectTab(tab)
+                        },
                         icon = { Icon(icon, contentDescription = tab.title) },
                         label = { Text(tab.title, fontSize = 11.sp) }
                     )
@@ -3315,27 +4061,31 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            when (state.selectedTab) {
-                StudioTab.EDITOR -> EditorScreen(
-                    state = state,
-                    viewModel = studioViewModel,
-                    onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
-                )
-                StudioTab.VALIDATOR -> ValidatorScreen(
-                    state = state,
-                    viewModel = studioViewModel
-                )
-                StudioTab.BUNDLER -> BundlerExportScreen(
-                    state = state,
-                    viewModel = studioViewModel
-                )
-                StudioTab.CAMOS -> CustomCamosScreen(
-                    state = state,
-                    viewModel = studioViewModel
-                )
-                StudioTab.TEMPLATES -> TemplatesScreen(
-                    viewModel = studioViewModel
-                )
+            if (showCredits) {
+                CreditsScreen()
+            } else {
+                when (state.selectedTab) {
+                    StudioTab.EDITOR -> EditorScreen(
+                        state = state,
+                        viewModel = studioViewModel,
+                        onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
+                    )
+                    StudioTab.VALIDATOR -> ValidatorScreen(
+                        state = state,
+                        viewModel = studioViewModel
+                    )
+                    StudioTab.BUNDLER -> BundlerExportScreen(
+                        state = state,
+                        viewModel = studioViewModel
+                    )
+                    StudioTab.CAMOS -> CustomCamosScreen(
+                        state = state,
+                        viewModel = studioViewModel
+                    )
+                    StudioTab.TEMPLATES -> TemplatesScreen(
+                        viewModel = studioViewModel
+                    )
+                }
             }
         }
     }

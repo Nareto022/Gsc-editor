@@ -4,34 +4,47 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DashboardCustomize
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.t6gsc.studio.ui.screens.BundlerExportScreen
+import com.t6gsc.studio.ui.screens.CreditsScreen
 import com.t6gsc.studio.ui.screens.CustomCamosScreen
 import com.t6gsc.studio.ui.screens.EditorScreen
 import com.t6gsc.studio.ui.screens.TemplatesScreen
@@ -57,6 +70,7 @@ class MainActivity : ComponentActivity() {
 fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
     val state by studioViewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
+    var showCredits by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -71,13 +85,43 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
+                navigationIcon = {
+                    if (showCredits) {
+                        IconButton(onClick = { showCredits = false }) {
+                            Icon(
+                                imageVector = Icons.Default.ArrowBack,
+                                contentDescription = "Volver",
+                                tint = T6Colors.TextPrimary
+                            )
+                        }
+                    }
+                },
                 title = {
                     Text(
-                        text = "T6 GSC Studio",
+                        text = if (showCredits) "Créditos · Libre Uso" else "T6 GSC Studio",
                         color = T6Colors.TextPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp
                     )
+                },
+                actions = {
+                    TextButton(onClick = { showCredits = !showCredits }) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "Créditos",
+                                tint = if (showCredits) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (showCredits) "Cerrar" else "Créditos",
+                                color = if (showCredits) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = T6Colors.Surface
@@ -95,8 +139,11 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                         StudioTab.TEMPLATES -> Icons.Default.DashboardCustomize
                     }
                     NavigationBarItem(
-                        selected = state.selectedTab == tab,
-                        onClick = { studioViewModel.selectTab(tab) },
+                        selected = !showCredits && state.selectedTab == tab,
+                        onClick = {
+                            showCredits = false
+                            studioViewModel.selectTab(tab)
+                        },
                         icon = { Icon(icon, contentDescription = tab.title) },
                         label = { Text(tab.title, fontSize = 11.sp) }
                     )
@@ -109,27 +156,31 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            when (state.selectedTab) {
-                StudioTab.EDITOR -> EditorScreen(
-                    state = state,
-                    viewModel = studioViewModel,
-                    onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
-                )
-                StudioTab.VALIDATOR -> ValidatorScreen(
-                    state = state,
-                    viewModel = studioViewModel
-                )
-                StudioTab.BUNDLER -> BundlerExportScreen(
-                    state = state,
-                    viewModel = studioViewModel
-                )
-                StudioTab.CAMOS -> CustomCamosScreen(
-                    state = state,
-                    viewModel = studioViewModel
-                )
-                StudioTab.TEMPLATES -> TemplatesScreen(
-                    viewModel = studioViewModel
-                )
+            if (showCredits) {
+                CreditsScreen()
+            } else {
+                when (state.selectedTab) {
+                    StudioTab.EDITOR -> EditorScreen(
+                        state = state,
+                        viewModel = studioViewModel,
+                        onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
+                    )
+                    StudioTab.VALIDATOR -> ValidatorScreen(
+                        state = state,
+                        viewModel = studioViewModel
+                    )
+                    StudioTab.BUNDLER -> BundlerExportScreen(
+                        state = state,
+                        viewModel = studioViewModel
+                    )
+                    StudioTab.CAMOS -> CustomCamosScreen(
+                        state = state,
+                        viewModel = studioViewModel
+                    )
+                    StudioTab.TEMPLATES -> TemplatesScreen(
+                        viewModel = studioViewModel
+                    )
+                }
             }
         }
     }

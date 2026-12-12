@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { GscCodeEditor } from './components/GscCodeEditor';
+import { GscCodeEditor, type ImportedBatchItem } from './components/GscCodeEditor';
 import { ValidatorPanel } from './components/ValidatorPanel';
 import { BundlerPanel, type CompiledBytecodeState } from './components/BundlerPanel';
 import { TemplatesPanel } from './components/TemplatesPanel';
 import { AndroidGitHubPanel } from './components/AndroidGitHubPanel';
 import { CustomCamoPanel } from './components/CustomCamoPanel';
+import { CreditsPanel } from './components/CreditsPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { validateGscProject, type GscValidationReport, type ValidationIssue } from './engine/gsc/validator';
@@ -23,7 +24,7 @@ import {
 import { createZipBlob } from './utils/zipBuilder';
 import { isProtectedT6BaseScript } from './engine/gsc/t6Registry';
 
-type WorkspaceTab = 'EDITOR' | 'VALIDATOR' | 'BUNDLER' | 'TEMPLATES' | 'CAMOS' | 'ANDROID';
+type WorkspaceTab = 'EDITOR' | 'VALIDATOR' | 'BUNDLER' | 'TEMPLATES' | 'CAMOS' | 'ANDROID' | 'CREDITS';
 
 const STORAGE_KEY = 't6_gsc_studio_project_v1';
 
@@ -48,6 +49,20 @@ function normalizeImportedScriptName(rawName: string): string {
   return cleaned.toLowerCase().endsWith('.gsc') || cleaned.toLowerCase().endsWith('.gsh')
     ? cleaned
     : `${cleaned}.gsc`;
+}
+
+function normalizeRelativeMapsPath(rawRel: string | undefined, fileName: string): string | undefined {
+  if (!rawRel) return undefined;
+  const normalized = rawRel.replace(/\\/g, '/').replace(/^\/+/, '');
+  const mapsIdx = normalized.toLowerCase().indexOf('maps/');
+  if (mapsIdx >= 0) {
+    return normalized.slice(mapsIdx);
+  }
+  const scriptsIdx = normalized.toLowerCase().indexOf('scripts/');
+  if (scriptsIdx >= 0) {
+    return normalized.slice(scriptsIdx);
+  }
+  return normalized || fileName;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -85,6 +100,7 @@ export default function App() {
   const [isCompiling, setIsCompiling] = useState(false);
   const [compiledBinary, setCompiledBinary] = useState<CompiledBytecodeState | null>(null);
   const [compileError, setCompileError] = useState<string | null>(null);
+  const [rawBinaryCache, setRawBinaryCache] = useState<Record<string, Uint8Array>>({});
 
   const [debouncedProject, setDebouncedProject] = useState<GscProject>(project);
 
@@ -126,12 +142,12 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 3500);
+    const timer = setTimeout(() => setToast(null), 3600);
     return () => clearTimeout(timer);
   }, [toast]);
 
   const activeFile = useMemo(
-    () => project.files.find((f) => f.id === activeFileId) ?? project.files[0],
+    () => project.files.find((f) => f.id == activeFileId) ?? project.files[0],
     [project.files, activeFileId]
   );
 
@@ -223,7 +239,6 @@ export default function App() {
     };
 
     if (replaceAsStandalone || isMassiveOrTxt) {
-      // Load standalone big menus (like Jiggy .txt) without mixing sample template functions
       const nextProject: GscProject = {
         ...project,
         name: name.replace(/\.(gsc|gsh)$/i, ''),
@@ -246,12 +261,8 @@ export default function App() {
     setCompileError(null);
   };
 
-  const handleImportBinary = async (rawName: string, bytes: Uint8Array, summaryText: string) => {
-    if (!compilerAvailable) {
-      setToast(summaryText);
-      return;
-    }
-    setToast(`Descompilando binario '${rawName}' con xensik/gsc-tool...`);
+  const decompileBinaryOnServer = async (rawName: string, bytes: Uint8Array): Promise<string | null> => {
+    if (!compilerAvailable) return null;
     try {
       const res = await fetch('/api/decompile-gsc', {
         method: 'POST',
@@ -262,14 +273,182 @@ export default function App() {
           fixup: true,
         }),
       });
-      const data = (await res.json()) as { ok?: boolean; sourceCode?: string; error?: string };
-      if (!res.ok || !data.ok || !data.sourceCode) {
-        setToast(data.error || summaryText);
-        return;
-      }
-      handleImportFile(rawName, data.sourceCode, undefined, true);
+      const data = (await res.json()) as { ok?: boolean; sourceCode?: string };
+      return res.ok && data.ok && data.sourceCode ? data.sourceCode : null;
     } catch {
+      return null;
+    }
+  };
+
+  const handleImportBinary = async (rawName: string, bytes: Uint8Array, summaryText: string) => {
+    if (!compilerAvailable) {
       setToast(summaryText);
+      return;
+    }
+    setToast(`Descompilando binario '${rawName}' con xensik/gsc-tool...`);
+    const sourceCode = await decompileBinaryOnServer(rawName, bytes);
+    if (!sourceCode) {
+      setToast(summaryText);
+      return;
+    }
+    handleImportFile(rawName, sourceCode, undefined, true);
+  };
+
+  const handleImportBatch = async (items: ImportedBatchItem[], sourceLabel: string) => {
+    const hasBinaries = items.some((i) => i.isCompiledBinary);
+    if (hasBinaries && compilerAvailable) {
+      setToast(`Leyendo y descompilando ${items.length} archivos desde '${sourceLabel}'...`);
+    }
+
+    const newFiles: GscFile[] = [];
+    const nextBinaryCache: Record<string, Uint8Array> = {};
+    let decompiledCount = 0;
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      const cleanName = normalizeImportedScriptName(item.name);
+      const relPath = normalizeRelativeMapsPath(item.relativePath, cleanName);
+      const id = `batch_${Date.now()}_${idx}`;
+
+      if (item.isCompiledBinary) {
+        nextBinaryCache[id] = item.bytes;
+        const decodedSource = await decompileBinaryOnServer(cleanName, item.bytes);
+        if (decodedSource) decompiledCount++;
+        newFiles.push({
+          id,
+          name: cleanName,
+          relativePath: relPath,
+          content:
+            decodedSource ??
+            `// Archivo binario compilado (${item.bytes.length} B): ${relPath || cleanName}\n// ${item.summaryText}\n`,
+          isEntryPoint: idx === 0,
+          includeInBundle: true,
+        });
+      } else {
+        newFiles.push({
+          id,
+          name: cleanName,
+          relativePath: relPath,
+          content: item.textContent ?? '',
+          isEntryPoint: idx === 0,
+          includeInBundle: true,
+        });
+      }
+    }
+
+    if (newFiles.length === 0) return;
+
+    const isZm = newFiles.some((f) => (f.relativePath || f.name).toLowerCase().includes('/zm/'));
+    const nextProject: GscProject = {
+      name: sourceLabel || 'Mod Pack T6',
+      gameMode: isZm ? 'ZOMBIES' : 'MULTIPLAYER',
+      files: newFiles,
+    };
+    setRawBinaryCache(nextBinaryCache);
+    setProject(nextProject);
+    setDebouncedProject(nextProject);
+    setActiveFileId(newFiles[0].id);
+    setCursorPos(0);
+    setCompiledBinary(null);
+    setCompileError(null);
+
+    const firstSafe = newFiles.find((f) => !isProtectedT6BaseScript(f.name));
+    if (firstSafe) {
+      setOutputName(firstSafe.name);
+    }
+
+    const decompNote = decompiledCount > 0 ? ` (${decompiledCount} descompilados)` : '';
+    setToast(`Carpeta '${sourceLabel}': ${newFiles.length} archivos cargados${decompNote}.`);
+  };
+
+  const handleAdaptMapsToSafeScript = () => {
+    const adaptedFiles = project.files.map((f, idx) => {
+      const safeName = isProtectedT6BaseScript(f.name)
+        ? idx === 0
+          ? 'mi_mod_menu.gsc'
+          : `parte_${idx + 1}_${f.name.replace(/^_+/, '')}`
+        : f.name;
+      return {
+        ...f,
+        name: safeName,
+        relativePath: undefined,
+      };
+    });
+    const nextProject = { ...project, files: adaptedFiles };
+    setProject(nextProject);
+    setDebouncedProject(nextProject);
+    setOutputName(adaptedFiles[0]?.name || 'mi_mod_menu.gsc');
+    setCompiledBinary(null);
+    setToast("Rutas 'maps/' adaptadas a 'scripts/mp/' (seguro contra opcode 83 en T6Requiem).");
+  };
+
+  const handleDownloadMapsStructureZip = async () => {
+    const selected = project.files.filter((f) => f.includeInBundle);
+    if (selected.length === 0) {
+      setToast('Selecciona al menos un archivo.');
+      return;
+    }
+
+    setIsCompiling(true);
+    setCompileError(null);
+    const subfolder = getPlutoniumSubfolder(project.gameMode);
+    const zipEntries: Array<{ path: string; content: string | Uint8Array }> = [];
+    let compiledCount = 0;
+
+    try {
+      for (const file of selected) {
+        const entryPath = file.relativePath || `${subfolder}/${file.name}`;
+        const cachedBin = rawBinaryCache[file.id];
+
+        if (compilerAvailable && !file.content.startsWith('// Archivo binario compilado')) {
+          const res = await fetch('/api/compile-gsc', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              scriptPath: entryPath,
+              sourceCode: file.content,
+              isClient: entryPath.toLowerCase().includes('.csc'),
+            }),
+          });
+          const data = (await res.json()) as { ok?: boolean; bytecodeBase64?: string; error?: string };
+          if (res.ok && data.ok && data.bytecodeBase64) {
+            zipEntries.push({ path: entryPath, content: base64ToBytes(data.bytecodeBase64) });
+            zipEntries.push({ path: `source/${file.name}`, content: file.content });
+            compiledCount++;
+            continue;
+          }
+        }
+
+        if (cachedBin) {
+          zipEntries.push({ path: entryPath, content: cachedBin });
+        } else {
+          zipEntries.push({ path: entryPath, content: file.content });
+        }
+      }
+
+      const readme = `PACK MAPS T6 EXPORTADO POR T6 GSC STUDIO (Creado por NeroMT)
+=================================================================
+Archivos incluidos: ${selected.length} (${compiledCount} compilados a GSC_OBJ)
+
+- Para Plutonium T6 (PC): copia la carpeta 'maps/' o 'scripts/' dentro de %localappdata%\\Plutonium\\storage\\t6\\
+- Para T6Requiem 2.4.1 (Android): se recomienda usar el botón "Adaptar a scripts/mp/" si algún archivo reemplaza un script base del juego y provoca opcode 83.
+`;
+      zipEntries.push({ path: 'LEEME_INSTALACION.txt', content: readme });
+
+      const blob = createZipBlob(zipEntries);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${(project.name || 'maps_pack').replace(/\s+/g, '_')}_T6_MapsPack.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setToast(`ZIP 'maps/' descargado (${selected.length} archivos, ${compiledCount} compilados GSC_OBJ).`);
+    } catch {
+      setToast('Error al generar el ZIP de carpeta maps/.');
+    } finally {
+      setIsCompiling(false);
     }
   };
 
@@ -294,6 +473,7 @@ export default function App() {
     const nextProject = { ...tpl.project, files: clonedFiles };
     setProject(nextProject);
     setDebouncedProject(nextProject);
+    setRawBinaryCache({});
     setActiveFileId(clonedFiles[0].id);
     setCursorPos(0);
     setCompiledBinary(null);
@@ -311,6 +491,7 @@ export default function App() {
     const nextProject = { ...tpl.project, files: clonedFiles };
     setProject(nextProject);
     setDebouncedProject(nextProject);
+    setRawBinaryCache({});
     setActiveFileId(clonedFiles[0].id);
     setCursorPos(0);
     setActiveTab('VALIDATOR');
@@ -538,8 +719,8 @@ export default function App() {
     const modJson = JSON.stringify(
       {
         name: project.name || baseName,
-        author: 'T6 GSC Studio',
-        description: `Mod Menu T6 (${project.gameMode}${isCompiled ? ' - GSC_OBJ compilado' : ''}) exportado para partidas privadas/locales.`,
+        author: 'NeroMT (T6 GSC Studio)',
+        description: `Mod Menu T6 (${project.gameMode}${isCompiled ? ' - GSC_OBJ compilado' : ''}) de libre uso.`,
         version: '1.0',
       },
       null,
@@ -623,6 +804,7 @@ Script principal: ${scriptPath}
     { id: 'CAMOS', label: 'Camos' },
     { id: 'TEMPLATES', label: 'Plantillas' },
     { id: 'ANDROID', label: 'Android APK' },
+    { id: 'CREDITS', label: 'Créditos' },
   ];
 
   return (
@@ -693,6 +875,7 @@ Script principal: ${scriptPath}
             onDeleteFile={handleDeleteFile}
             onImportFile={(name, content, lineCount) => handleImportFile(name, content, lineCount)}
             onImportBinary={handleImportBinary}
+            onImportBatch={(items, sourceLabel) => void handleImportBatch(items, sourceLabel)}
             onNotify={setToast}
             onChangeCode={handleChangeCode}
             onCursorChange={setCursorPos}
@@ -751,6 +934,9 @@ Script principal: ${scriptPath}
               setOutputName(name);
             }}
             onImportQuickFile={(name, content) => handleImportFile(name, content)}
+            onImportBatch={(items, sourceLabel) => void handleImportBatch(items, sourceLabel)}
+            onAdaptMapsToSafeScript={handleAdaptMapsToSafeScript}
+            onDownloadMapsStructureZip={() => void handleDownloadMapsStructureZip()}
             onCompileBytecode={() => void handleCompileBytecode()}
             onDownloadCompiledGsc={handleDownloadCompiledGsc}
             onExportCompiledFolder={() => void handleExportCompiledFolder()}
@@ -771,7 +957,23 @@ Script principal: ${scriptPath}
         {activeTab === 'CAMOS' && <CustomCamoPanel onNotify={setToast} />}
 
         {activeTab === 'ANDROID' && <AndroidGitHubPanel />}
+
+        {activeTab === 'CREDITS' && <CreditsPanel />}
       </main>
+
+      <footer className="px-6 py-3 border-t border-[#1F2937] bg-[#0B0F17] text-xs text-[#9CA3AF] flex flex-wrap items-center justify-between gap-2">
+        <span>
+          T6 GSC Studio &amp; Custom Camos · Creado por <strong className="text-[#F9FAFB]">NeroMT</strong> · Software de{' '}
+          <strong className="text-[#4ADE80]">Libre Uso</strong>
+        </span>
+        <button
+          type="button"
+          onClick={() => setActiveTab('CREDITS')}
+          className="text-[#38BDF8] hover:underline cursor-pointer"
+        >
+          Ver créditos completos
+        </button>
+      </footer>
 
       {!isOnline && (
         <div className="fixed bottom-5 left-5 z-50 px-3.5 py-2 bg-[#111827] border border-[#F59E0B] rounded-md text-xs text-[#FCD34D] shadow-lg">

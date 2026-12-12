@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -87,10 +88,18 @@ fun EditorScreen(
     var optExtra by remember { mutableStateOf("") }
 
     val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importMultipleGscFiles(context, uris)
+        }
+    }
+
+    val mapsFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            viewModel.importGscFile(context, uri)
+            viewModel.importMapsFolder(context, uri)
         }
     }
 
@@ -149,7 +158,7 @@ fun EditorScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = file.name,
+                            text = file.relativePath ?: file.name,
                             color = if (isSelected) T6Colors.PrimaryOrange else T6Colors.TextPrimary,
                             fontSize = 12.sp,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
@@ -189,6 +198,14 @@ fun EditorScreen(
                     modifier = Modifier.size(32.dp)
                 ) {
                     Icon(Icons.Default.FileOpen, contentDescription = "Importar .gsc / .txt", tint = T6Colors.AccentCyan)
+                }
+            }
+            item {
+                IconButton(
+                    onClick = { mapsFolderLauncher.launch(null) },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = "Importar carpeta maps/", tint = T6Colors.PrimaryOrange)
                 }
             }
             item {

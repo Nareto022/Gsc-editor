@@ -4,6 +4,7 @@ export type T6ClientTarget = 'PLUTONIUM' | 'T6_REQUIEM';
 export interface GscFile {
   id: string;
   name: string;
+  relativePath?: string;
   content: string;
   isEntryPoint: boolean;
   includeInBundle: boolean;

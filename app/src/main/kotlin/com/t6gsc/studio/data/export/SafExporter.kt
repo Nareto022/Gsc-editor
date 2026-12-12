@@ -10,6 +10,15 @@ import com.t6gsc.studio.engine.gsc.nativecompiler.T6NativeCompiler
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+data class ImportedSafScript(
+    val name: String,
+    val relativePath: String?,
+    val content: String,
+    val rawBytes: ByteArray,
+    val isCompiledBinary: Boolean,
+    val summaryText: String
+)
+
 object SafExporter {
 
     fun persistFolderPermission(context: Context, treeUri: Uri): String {
@@ -27,19 +36,7 @@ object SafExporter {
         return runCatching {
             val doc = DocumentFile.fromSingleUri(context, fileUri)
             val rawName = doc?.name ?: "importado.gsc"
-            val strippedTxt = if (rawName.endsWith(".txt", ignoreCase = true)) {
-                rawName.dropLast(4).ifBlank { "importado" }
-            } else {
-                rawName
-            }
-            val fileName = if (
-                strippedTxt.endsWith(".gsc", ignoreCase = true) ||
-                strippedTxt.endsWith(".gsh", ignoreCase = true)
-            ) {
-                strippedTxt
-            } else {
-                "$strippedTxt.gsc"
-            }
+            val fileName = normalizeImportedScriptName(rawName)
 
             val bytes = context.contentResolver.openInputStream(fileUri)?.use { input ->
                 input.readBytes()
@@ -66,6 +63,138 @@ object SafExporter {
 
             fileName to bytes.toString(Charsets.UTF_8)
         }
+    }
+
+    fun readMultipleGscFiles(context: Context, uris: List<Uri>): Result<List<ImportedSafScript>> {
+        return runCatching {
+            val result = mutableListOf<ImportedSafScript>()
+            for (uri in uris) {
+                val doc = DocumentFile.fromSingleUri(context, uri)
+                val rawName = doc?.name ?: "importado_${result.size + 1}.gsc"
+                result.add(readUriAsImportedScript(context, uri, rawName, relativePath = null))
+            }
+            if (result.isEmpty()) error("No se seleccionaron archivos válidos.")
+            result
+        }
+    }
+
+    fun readMapsFolderTree(context: Context, treeUri: Uri): Result<Pair<String, List<ImportedSafScript>>> {
+        return runCatching {
+            val rootFolder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+            val rootName = rootFolder.name ?: "maps"
+            val collected = mutableListOf<ImportedSafScript>()
+
+            fun traverse(dir: DocumentFile, currentRel: String, depth: Int) {
+                if (depth > 8 || collected.size >= 200) return
+                val children = dir.listFiles().sortedBy { it.name?.lowercase() ?: "" }
+                for (child in children) {
+                    if (collected.size >= 200) break
+                    val name = child.name ?: continue
+                    val nextRel = if (currentRel.isEmpty()) name else "$currentRel/$name"
+                    if (child.isDirectory) {
+                        traverse(child, nextRel, depth + 1)
+                    } else if (child.isFile && isSupportedScriptName(name)) {
+                        val normalizedRel = normalizeMapsRelativePath(rootName, nextRel)
+                        collected.add(readUriAsImportedScript(context, child.uri, name, normalizedRel))
+                    }
+                }
+            }
+
+            traverse(rootFolder, "", 0)
+            if (collected.isEmpty()) {
+                error("No se encontraron archivos .gsc, .txt o .gsh en '$rootName'.")
+            }
+            rootName to collected
+        }
+    }
+
+    private fun readUriAsImportedScript(
+        context: Context,
+        fileUri: Uri,
+        rawName: String,
+        relativePath: String?
+    ): ImportedSafScript {
+        val fileName = normalizeImportedScriptName(rawName)
+        val bytes = context.contentResolver.openInputStream(fileUri)?.use { input ->
+            input.readBytes()
+        } ?: error("No se pudo leer '$rawName'.")
+
+        val inspection = T6GscObjInspector.inspect(bytes, fileName)
+        if (inspection.isCompiledBinary) {
+            val decompiledContent = if (T6NativeCompiler.isAvailable()) {
+                T6NativeCompiler.decompileT6Bytecode(
+                    bytecode = bytes,
+                    t6Fixup = true,
+                    isClient = fileName.contains(".csc", ignoreCase = true)
+                ).getOrNull()?.let { decoded ->
+                    val headerComment = "// Descompilado con xensik/gsc-tool desde ${inspection.kind}" +
+                        (inspection.scriptName?.let { " ($it)" } ?: "") + "\n"
+                    headerComment + decoded
+                }
+            } else {
+                null
+            }
+
+            return ImportedSafScript(
+                name = fileName,
+                relativePath = relativePath,
+                content = decompiledContent
+                    ?: "// Archivo binario compilado (${bytes.size} B): ${relativePath ?: fileName}\n// ${inspection.summaryText}\n",
+                rawBytes = bytes,
+                isCompiledBinary = true,
+                summaryText = inspection.summaryText
+            )
+        }
+
+        return ImportedSafScript(
+            name = fileName,
+            relativePath = relativePath,
+            content = bytes.toString(Charsets.UTF_8),
+            rawBytes = bytes,
+            isCompiledBinary = false,
+            summaryText = inspection.summaryText
+        )
+    }
+
+    private fun isSupportedScriptName(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.endsWith(".gsc") ||
+            lower.endsWith(".txt") ||
+            lower.endsWith(".gsh") ||
+            lower.endsWith(".gscbin") ||
+            lower.endsWith(".csc")
+    }
+
+    private fun normalizeImportedScriptName(rawName: String): String {
+        val cleaned = rawName.trim()
+            .removeSuffix(".txt").removeSuffix(".TXT")
+            .removeSuffix(".gscbin").removeSuffix(".GSCBIN")
+            .ifBlank { "importado" }
+        return if (
+            cleaned.endsWith(".gsc", ignoreCase = true) ||
+            cleaned.endsWith(".gsh", ignoreCase = true) ||
+            cleaned.endsWith(".csc", ignoreCase = true)
+        ) {
+            cleaned
+        } else {
+            "$cleaned.gsc"
+        }
+    }
+
+    private fun normalizeMapsRelativePath(rootName: String, relInsideRoot: String): String {
+        val combined = if (rootName.equals("maps", ignoreCase = true) || rootName.equals("scripts", ignoreCase = true)) {
+            "${rootName.lowercase()}/$relInsideRoot"
+        } else {
+            relInsideRoot
+        }.replace('\\', '/').trimStart('/')
+
+        val lower = combined.lowercase()
+        val mapsIdx = lower.indexOf("maps/")
+        if (mapsIdx >= 0) return combined.substring(mapsIdx)
+        val scriptsIdx = lower.indexOf("scripts/")
+        if (scriptsIdx >= 0) return combined.substring(scriptsIdx)
+        return combined
     }
 
     fun exportGscFile(
@@ -416,6 +545,45 @@ object SafExporter {
                     writeZipEntry(zos, "LEEME_CAMOS.txt", readme)
                 }
             } ?: error("No se pudo escribir el archivo ZIP de camo.")
+
+            "${folder.name ?: "Carpeta"}/$zipName"
+        }
+    }
+
+    fun exportMapsPackZip(
+        context: Context,
+        treeUri: Uri,
+        projectName: String,
+        entries: List<Pair<String, ByteArray>>,
+        readme: String
+    ): Result<String> {
+        return runCatching {
+            val folder = DocumentFile.fromTreeUri(context, treeUri)
+                ?: error("No se pudo acceder a la carpeta seleccionada.")
+
+            val slug = projectName.trim().lowercase()
+                .replace(Regex("[^a-z0-9_-]+"), "_")
+                .trim('_')
+                .ifEmpty { "maps_pack" }
+            val zipName = "${slug}_T6_MapsPack.zip"
+
+            folder.findFile(zipName)?.delete()
+            val targetZip = folder.createFile("application/zip", zipName)
+                ?: error("No se pudo crear '$zipName' en la carpeta elegida.")
+
+            val writtenPaths = HashSet<String>()
+            context.contentResolver.openOutputStream(targetZip.uri, "w")?.use { out ->
+                ZipOutputStream(out).use { zos ->
+                    for ((rawPath, bytes) in entries) {
+                        val cleanPath = rawPath.replace('\\', '/').trimStart('/')
+                        if (cleanPath.isBlank() || !writtenPaths.add(cleanPath)) continue
+                        writeZipBinaryEntry(zos, cleanPath, bytes)
+                    }
+                    if (writtenPaths.add("LEEME_INSTALACION.txt")) {
+                        writeZipEntry(zos, "LEEME_INSTALACION.txt", readme)
+                    }
+                }
+            } ?: error("No se pudo escribir el archivo ZIP de maps/.")
 
             "${folder.name ?: "Carpeta"}/$zipName"
         }
