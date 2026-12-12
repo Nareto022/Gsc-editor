@@ -81,7 +81,8 @@ data class ImportedSafScript(
     val content: String,
     val rawBytes: ByteArray,
     val isCompiledBinary: Boolean,
-    val summaryText: String
+    val summaryText: String,
+    val errorMessage: String? = null
 )
 
 object SafExporter {
@@ -187,28 +188,38 @@ object SafExporter {
 
         val inspection = T6GscObjInspector.inspect(bytes, fileName)
         if (inspection.isCompiledBinary) {
+            var decompileError: String? = null
             val decompiledContent = if (T6NativeCompiler.isAvailable()) {
                 T6NativeCompiler.decompileT6Bytecode(
                     bytecode = bytes,
                     t6Fixup = true,
                     isClient = fileName.contains(".csc", ignoreCase = true)
-                ).getOrNull()?.let { decoded ->
-                    val headerComment = "// Descompilado con xensik/gsc-tool desde \${inspection.kind}" +
-                        (inspection.scriptName?.let { " ($it)" } ?: "") + "\\n"
-                    headerComment + decoded
-                }
+                ).fold(
+                    onSuccess = { decoded ->
+                        val headerComment = "// Descompilado con xensik/gsc-tool desde \${inspection.kind}" +
+                            (inspection.scriptName?.let { " ($it)" } ?: "") + "\\n"
+                        headerComment + decoded
+                    },
+                    onFailure = { err ->
+                        decompileError = err.localizedMessage ?: "Error al descompilar"
+                        null
+                    }
+                )
             } else {
+                decompileError = "Compilador nativo NDK no disponible"
                 null
             }
 
+            val detailLine = decompileError?.let { "// Detalle gsc-tool: $it\\n" } ?: ""
             return ImportedSafScript(
                 name = fileName,
                 relativePath = relativePath,
                 content = decompiledContent
-                    ?: "// Archivo binario compilado (\${bytes.size} B): \${relativePath ?: fileName}\\n// \${inspection.summaryText}\\n",
+                    ?: "// Archivo binario compilado (\${bytes.size} B): \${relativePath ?: fileName}\\n// \${inspection.summaryText}\\n$detailLine",
                 rawBytes = bytes,
                 isCompiledBinary = true,
-                summaryText = inspection.summaryText
+                summaryText = inspection.summaryText,
+                errorMessage = decompileError
             )
         }
 
@@ -1043,6 +1054,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import com.t6gsc.studio.data.export.ImportedSafScript
 import com.t6gsc.studio.data.export.SafExporter
+import com.t6gsc.studio.engine.gsc.binary.T6GscObjInspector
 import com.t6gsc.studio.data.model.GscFile
 import com.t6gsc.studio.data.model.GscProject
 import com.t6gsc.studio.data.model.T6ClientTarget
@@ -1084,6 +1096,19 @@ enum class StudioTab(val title: String) {
     TEMPLATES("Plantillas")
 }
 
+enum class TerminalLogKind {
+    COMMAND, INFO, SUCCESS, ERROR, OUTPUT
+}
+
+data class TerminalLogEntry(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val kind: TerminalLogKind,
+    val text: String,
+    val outputName: String? = null,
+    val outputBytes: ByteArray? = null,
+    val targetFileId: String? = null
+)
+
 data class StudioUiState(
     val selectedTab: StudioTab = StudioTab.EDITOR,
     val project: GscProject = T6MenuTemplates.multiplayerBaseTemplate().project,
@@ -1113,6 +1138,13 @@ data class StudioUiState(
     val camoAdjustments: CamoAdjustments = CamoAdjustments(),
     val camoPreviewArgb: IntArray = IntArray(0),
     val camoPreviewSize: Int = 256,
+    val terminalCommand: String = "gsc-tool -m decomp -g t6 -s pc main_menu.gsc",
+    val terminalLogs: List<TerminalLogEntry> = listOf(
+        TerminalLogEntry(
+            kind = TerminalLogKind.INFO,
+            text = "Terminal T6 GSC lista (\${T6NativeCompiler.engineVersion()}). Escribe 'help' o sube un .gsc para ejecutar gsc-tool."
+        )
+    ),
     val statusMessage: String? = null
 ) {
     val activeFile: GscFile?
@@ -1454,6 +1486,347 @@ class StudioViewModel : ViewModel() {
                 it.copy(statusMessage = "Error al exportar ZIP maps/: \${err.localizedMessage ?: "desconocido"}")
             }
         }
+    }
+
+    // ==================== TERMINAL GSC-TOOL (SIN TERMUX) ====================
+
+    fun setTerminalCommand(cmd: String) {
+        _uiState.update { it.copy(terminalCommand = cmd) }
+    }
+
+    fun clearTerminalLogs() {
+        _uiState.update { it.copy(terminalLogs = emptyList()) }
+    }
+
+    fun importFileToTerminal(context: Context, uri: Uri) {
+        SafExporter.readMultipleGscFiles(context, listOf(uri)).onSuccess { list ->
+            val item = list.firstOrNull() ?: return@onSuccess
+            val newFile = GscFile(
+                name = item.name,
+                content = item.content,
+                isEntryPoint = false,
+                includeInBundle = true,
+                relativePath = item.relativePath
+            )
+            if (item.isCompiledBinary) {
+                rawBinaryCache[newFile.id] = item.rawBytes
+            }
+            val suggestedCmd = if (item.isCompiledBinary) {
+                "gsc-tool -m decomp -g t6 -s pc \${item.name}"
+            } else {
+                "gsc-tool -m comp -g t6 -s pc \${_uiState.value.project.gameMode.plutoniumSubfolder}/\${item.name}"
+            }
+            _uiState.update { state ->
+                val remaining = state.project.files.filterNot { it.name.equals(item.name, ignoreCase = true) }
+                val updatedProject = state.project.copy(files = remaining + newFile)
+                state.copy(
+                    project = updatedProject,
+                    terminalCommand = suggestedCmd,
+                    terminalLogs = state.terminalLogs + TerminalLogEntry(
+                        kind = TerminalLogKind.INFO,
+                        text = "Archivo cargado en Terminal: \${item.name} (\${item.rawBytes.size / 1024} KB)\\n\${item.summaryText}"
+                    )
+                )
+            }
+        }.onFailure { err ->
+            appendTerminalLog(
+                TerminalLogKind.ERROR,
+                "Error al subir archivo a Terminal: \${err.localizedMessage ?: "desconocido"}"
+            )
+        }
+    }
+
+    fun executeTerminalCommand(rawLine: String) {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) return
+        appendTerminalLog(TerminalLogKind.COMMAND, "$ $trimmed")
+
+        val tokens = tokenizeCommand(trimmed)
+        if (tokens.isEmpty()) return
+        val cmd = tokens[0].lowercase()
+
+        when (cmd) {
+            "clear", "cls" -> {
+                clearTerminalLogs()
+                return
+            }
+            "help", "?" -> {
+                appendTerminalLog(
+                    TerminalLogKind.INFO,
+                    """
+                        Comandos compatibles con Termux / xensik gsc-tool:
+                          gsc-tool -m decomp -g t6 -s pc <archivo.gsc>
+                          gsc-tool -m comp -g t6 -s pc <archivo.gsc>
+                          gsc-tool -m disasm -g t6 -s pc <archivo.gsc>
+                          inspect <archivo.gsc>
+                          ls | pwd | cat <archivo.gsc> | clear
+                    """.trimIndent()
+                )
+                return
+            }
+            "pwd" -> {
+                appendTerminalLog(TerminalLogKind.OUTPUT, "/workspace/\${_uiState.value.project.gameMode.plutoniumSubfolder}")
+                return
+            }
+            "ls", "dir" -> {
+                val state = _uiState.value
+                val text = state.project.files.joinToString("\\n") { f ->
+                    val bin = rawBinaryCache[f.id]
+                    val kindTag = if (bin != null) "\${bin.size} B (binario)" else "\${f.content.length} B (texto)"
+                    "- \${f.relativePath ?: f.name}   [$kindTag]"
+                }
+                appendTerminalLog(TerminalLogKind.OUTPUT, text)
+                return
+            }
+            "cat" -> {
+                val target = tokens.getOrNull(1)
+                if (target == null) {
+                    appendTerminalLog(TerminalLogKind.ERROR, "Uso: cat <archivo.gsc>")
+                    return
+                }
+                val file = findTerminalFile(target)
+                if (file == null) {
+                    appendTerminalLog(TerminalLogKind.ERROR, "Archivo no encontrado: $target")
+                    return
+                }
+                val preview = file.content.lineSequence().take(80).joinToString("\\n")
+                appendTerminalLog(TerminalLogKind.OUTPUT, preview)
+                return
+            }
+            "inspect", "info" -> {
+                val target = tokens.getOrNull(1)
+                if (target == null) {
+                    appendTerminalLog(TerminalLogKind.ERROR, "Uso: inspect <archivo.gsc>")
+                    return
+                }
+                val file = findTerminalFile(target)
+                if (file == null) {
+                    appendTerminalLog(TerminalLogKind.ERROR, "Archivo no encontrado: $target")
+                    return
+                }
+                val bytes = rawBinaryCache[file.id] ?: file.content.toByteArray(Charsets.UTF_8)
+                val info = T6GscObjInspector.inspect(bytes, file.name)
+                val stringsLine = if (info.previewStrings.isNotEmpty()) {
+                    "\\nStrings: \${info.previewStrings.joinToString(", ")}"
+                } else ""
+                appendTerminalLog(TerminalLogKind.INFO, "\${info.summaryText}\\nMagic: \${info.magicHex}$stringsLine")
+                return
+            }
+            "gsc-tool", "./gsc-tool", "t6-gsc-cli", "gsc" -> {
+                runGscToolCommand(tokens)
+                return
+            }
+            else -> {
+                appendTerminalLog(
+                    TerminalLogKind.ERROR,
+                    "Comando no reconocido: '\${tokens[0]}'. Escribe 'help' para ver las opciones."
+                )
+            }
+        }
+    }
+
+    private fun runGscToolCommand(tokens: List<String>) {
+        var mode = ""
+        var inputArg = ""
+        var outputArg: String? = null
+        var isClient = false
+        var fixup = true
+        val positional = mutableListOf<String>()
+
+        var i = 1
+        while (i < tokens.size) {
+            val tk = tokens[i]
+            val lower = tk.lowercase()
+            when {
+                (lower == "-m" || lower == "--mode") && i + 1 < tokens.size -> mode = tokens[++i].lowercase()
+                (lower == "-g" || lower == "--game") && i + 1 < tokens.size -> i++
+                (lower == "-s" || lower == "--system") && i + 1 < tokens.size -> i++
+                (lower == "-i" || lower == "--input") && i + 1 < tokens.size -> inputArg = tokens[++i]
+                (lower == "-o" || lower == "--output") && i + 1 < tokens.size -> outputArg = tokens[++i]
+                lower == "--client" || lower == "-c" -> isClient = true
+                lower == "--nofixup" -> fixup = false
+                !tk.startsWith("-") -> positional.add(tk)
+            }
+            i++
+        }
+
+        val normalizedMode = when (mode) {
+            "comp", "compile" -> "comp"
+            "decomp", "decompile" -> "decomp"
+            "disasm", "disassemble" -> "disasm"
+            else -> {
+                appendTerminalLog(TerminalLogKind.ERROR, "Falta -m decomp | comp | disasm.")
+                return
+            }
+        }
+
+        val target = inputArg.ifEmpty { positional.firstOrNull().orEmpty() }
+        if (target.isEmpty()) {
+            appendTerminalLog(TerminalLogKind.ERROR, "Falta el archivo de entrada. Ej: gsc-tool -m $normalizedMode -g t6 -s pc mi_menu.gsc")
+            return
+        }
+
+        val file = findTerminalFile(target)
+        if (file == null) {
+            appendTerminalLog(TerminalLogKind.ERROR, "No se encontró '$target' en el proyecto. Súbelo arriba o revisa 'ls'.")
+            return
+        }
+
+        if (!T6NativeCompiler.isAvailable()) {
+            appendTerminalLog(
+                TerminalLogKind.ERROR,
+                "Compilador nativo no disponible en este build (\${T6NativeCompiler.engineVersion()}). Compila el APK mediante GitHub Actions con NDK."
+            )
+            return
+        }
+
+        val state = _uiState.value
+        val clientFlag = isClient || target.contains(".csc", ignoreCase = true)
+
+        if (normalizedMode == "comp") {
+            if (rawBinaryCache[file.id] != null && file.content.startsWith("// Archivo binario compilado")) {
+                appendTerminalLog(TerminalLogKind.ERROR, "'\${file.name}' ya es bytecode binario sin fuente editable.")
+                return
+            }
+            val scriptPath = if ('/' in target) target else "\${state.project.gameMode.plutoniumSubfolder}/\${file.name}"
+            T6NativeCompiler.compileToT6Bytecode(
+                scriptPath = scriptPath,
+                sourceCode = file.content,
+                gameMode = state.project.gameMode,
+                isClient = clientFlag,
+                projectFiles = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+            ).onSuccess { compiled ->
+                val outName = outputArg ?: file.name
+                appendTerminalLog(
+                    kind = TerminalLogKind.SUCCESS,
+                    text = "Compilado OK (\${compiled.size} B) -> $scriptPath",
+                    outputName = outName,
+                    outputBytes = compiled
+                )
+            }.onFailure { err ->
+                appendTerminalLog(
+                    TerminalLogKind.ERROR,
+                    "gsc-tool (compile) falló:\\n\${err.localizedMessage ?: "error desconocido"}"
+                )
+            }
+            return
+        }
+
+        val rawBytes = rawBinaryCache[file.id]
+        if (rawBytes == null) {
+            appendTerminalLog(
+                TerminalLogKind.ERROR,
+                "'\${file.name}' es texto fuente, no bytecode compilado. Para compilar usa: gsc-tool -m comp -g t6 -s pc \${state.project.gameMode.plutoniumSubfolder}/\${file.name}"
+            )
+            return
+        }
+
+        if (normalizedMode == "disasm") {
+            T6NativeCompiler.disassembleT6Bytecode(rawBytes, t6Fixup = fixup, isClient = clientFlag).onSuccess { asmText ->
+                val asmName = outputArg ?: (file.name.removeSuffix(".gsc") + ".gscasm")
+                val preview = asmText.lineSequence().take(80).joinToString("\\n")
+                appendTerminalLog(
+                    kind = TerminalLogKind.SUCCESS,
+                    text = "Desensamblado OK (\${asmText.length} B):\\n$preview",
+                    outputName = asmName,
+                    outputBytes = asmText.toByteArray(Charsets.UTF_8)
+                )
+            }.onFailure { err ->
+                appendTerminalLog(TerminalLogKind.ERROR, "gsc-tool (disasm) falló:\\n\${err.localizedMessage ?: "error"}")
+            }
+            return
+        }
+
+        val info = T6GscObjInspector.inspect(rawBytes, file.name)
+        T6NativeCompiler.decompileT6Bytecode(rawBytes, t6Fixup = fixup, isClient = clientFlag).onSuccess { decoded ->
+            val outName = outputArg ?: "decomp_\${file.name.trimStart('_')}"
+            val outFile = GscFile(name = outName, content = decoded, isEntryPoint = false, includeInBundle = true)
+            _uiState.update { cur ->
+                val kept = cur.project.files.filterNot { it.name.equals(outName, ignoreCase = true) }
+                cur.copy(project = cur.project.copy(files = kept + outFile))
+            }
+            val linesTotal = decoded.count { it == '\\n' } + 1
+            val preview = decoded.lineSequence().take(45).joinToString("\\n")
+            appendTerminalLog(
+                kind = TerminalLogKind.SUCCESS,
+                text = "Descompilado OK ($linesTotal líneas, \${decoded.length} B) -> $outName\\n\\n$preview",
+                outputName = outName,
+                outputBytes = decoded.toByteArray(Charsets.UTF_8),
+                targetFileId = outFile.id
+            )
+        }.onFailure { err ->
+            val gscStudioHint = if ((info.scriptName ?: "").contains("_imcsx_gsc_studio", ignoreCase = true) || info.csegSize == 0L) {
+                "\\n\\nDiagnóstico: \${info.summaryText}\\nEste archivo fue compilado con GSC Studio (iMCSx) con CRC/cseg alterados o protección anti-descompilado."
+            } else ""
+            appendTerminalLog(
+                TerminalLogKind.ERROR,
+                "gsc-tool (decomp) devolvió error:\\n\${err.localizedMessage ?: "error desconocido"}$gscStudioHint"
+            )
+        }
+    }
+
+    fun saveTerminalOutputBytes(context: Context, fileName: String, bytes: ByteArray) {
+        val uri = _uiState.value.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta destino.") }
+            return
+        }
+        SafExporter.exportBinaryFile(context, uri, fileName, bytes).onSuccess { path ->
+            _uiState.update { it.copy(statusMessage = "Guardado desde Terminal: $path") }
+        }.onFailure { err ->
+            _uiState.update { it.copy(statusMessage = "Error al guardar: \${err.localizedMessage ?: "desconocido"}") }
+        }
+    }
+
+    private fun appendTerminalLog(
+        kind: TerminalLogKind,
+        text: String,
+        outputName: String? = null,
+        outputBytes: ByteArray? = null,
+        targetFileId: String? = null
+    ) {
+        _uiState.update { state ->
+            state.copy(
+                terminalLogs = state.terminalLogs + TerminalLogEntry(
+                    kind = kind,
+                    text = text,
+                    outputName = outputName,
+                    outputBytes = outputBytes,
+                    targetFileId = targetFileId
+                )
+            )
+        }
+    }
+
+    private fun findTerminalFile(rawTarget: String): GscFile? {
+        val clean = rawTarget.trim().replace('\\\\', '/').removePrefix("./").lowercase()
+        val base = clean.substringAfterLast('/')
+        val files = _uiState.value.project.files
+        return files.firstOrNull { (it.relativePath ?: "").lowercase() == clean }
+            ?: files.firstOrNull { it.name.lowercase() == clean }
+            ?: files.firstOrNull { it.name.lowercase() == base }
+    }
+
+    private fun tokenizeCommand(line: String): List<String> {
+        val tokens = mutableListOf<String>()
+        val sb = StringBuilder()
+        var quote: Char? = null
+        for (ch in line) {
+            if (quote != null) {
+                if (ch == quote) quote = null else sb.append(ch)
+            } else if (ch == '"' || ch == '\\'') {
+                quote = ch
+            } else if (ch.isWhitespace()) {
+                if (sb.isNotEmpty()) {
+                    tokens.add(sb.toString())
+                    sb.clear()
+                }
+            } else {
+                sb.append(ch)
+            }
+        }
+        if (sb.isNotEmpty()) tokens.add(sb.toString())
+        return tokens
     }
 
     fun insertGeneratedOption(
@@ -3013,7 +3386,8 @@ import com.t6gsc.studio.ui.viewmodel.StudioViewModel
 @Composable
 fun BundlerExportScreen(
     state: StudioUiState,
-    viewModel: StudioViewModel
+    viewModel: StudioViewModel,
+    onOpenTerminal: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -3412,6 +3786,15 @@ fun BundlerExportScreen(
                                     fontSize = 11.sp,
                                     modifier = Modifier.weight(1f)
                                 )
+                                Button(
+                                    onClick = onOpenTerminal,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = T6Colors.AccentCyan,
+                                        contentColor = Color.Black
+                                    )
+                                ) {
+                                    Text("Terminal", fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                }
                                 IconButton(
                                     onClick = { clipboard.setText(AnnotatedString(termuxCmd)) },
                                     modifier = Modifier.size(28.dp)
@@ -3900,6 +4283,337 @@ private fun CreditItemCard(
 `,
   },
   {
+    path: 'app/src/main/kotlin/com/t6gsc/studio/ui/screens/TerminalScreen.kt',
+    category: 'UI Compose',
+    description: 'Terminal gsc-tool integrada para descompilar, compilar, desensamblar e inspeccionar sin Termux.',
+    content: `package com.t6gsc.studio.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.t6gsc.studio.ui.theme.T6Colors
+import com.t6gsc.studio.ui.viewmodel.StudioUiState
+import com.t6gsc.studio.ui.viewmodel.StudioViewModel
+import com.t6gsc.studio.ui.viewmodel.TerminalLogKind
+
+@Composable
+fun TerminalScreen(
+    state: StudioUiState,
+    viewModel: StudioViewModel,
+    onOpenEditor: () -> Unit
+) {
+    val context = LocalContext.current
+    val listState = rememberLazyListState()
+    var selectedTarget by remember(state.project.files) {
+        mutableStateOf(state.activeFile?.name ?: state.project.files.firstOrNull()?.name ?: "mi_menu.gsc")
+    }
+
+    val uploadLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importFileToTerminal(context, uri)
+        }
+    }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.setExportFolder(context, uri)
+        }
+    }
+
+    LaunchedEffect(state.terminalLogs.size) {
+        if (state.terminalLogs.isNotEmpty()) {
+            listState.animateScrollToItem(state.terminalLogs.lastIndex)
+        }
+    }
+
+    val subfolder = state.project.gameMode.plutoniumSubfolder
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(T6Colors.Background)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Terminal gsc-tool (Sin Termux)",
+                    color = T6Colors.TextPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (state.nativeCompilerAvailable) {
+                        "Motor activo: \${state.nativeEngineVersion}"
+                    } else {
+                        "Modo inspección (compila APK con NDK para descompilar en Android)"
+                    },
+                    color = if (state.nativeCompilerAvailable) T6Colors.SuccessGreen else T6Colors.WarningAmber,
+                    fontSize = 11.sp
+                )
+            }
+
+            IconButtonCompact(
+                onClick = { viewModel.clearTerminalLogs() }
+            )
+        }
+
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(state.project.files, key = { it.id }) { file ->
+                FilterChip(
+                    selected = selectedTarget == file.name,
+                    onClick = {
+                        selectedTarget = file.name
+                        viewModel.setTerminalCommand("gsc-tool -m decomp -g t6 -s pc \${file.name}")
+                    },
+                    label = {
+                        Text(
+                            text = file.relativePath ?: file.name,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp
+                        )
+                    }
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(onClick = { uploadLauncher.launch(arrayOf("*/*")) }) {
+                Icon(Icons.Default.FileOpen, contentDescription = null, tint = T6Colors.AccentCyan, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Subir .gsc / .txt", fontSize = 11.sp)
+            }
+            Button(
+                onClick = {
+                    val cmd = "gsc-tool -m decomp -g t6 -s pc $selectedTarget"
+                    viewModel.setTerminalCommand(cmd)
+                    viewModel.executeTerminalCommand(cmd)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = T6Colors.PrimaryOrange, contentColor = Color.Black)
+            ) {
+                Text("Descompilar", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+                onClick = {
+                    val path = if ('/' in selectedTarget) selectedTarget else "$subfolder/$selectedTarget"
+                    val cmd = "gsc-tool -m comp -g t6 -s pc $path"
+                    viewModel.setTerminalCommand(cmd)
+                    viewModel.executeTerminalCommand(cmd)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = T6Colors.AccentCyan, contentColor = Color.Black)
+            ) {
+                Text("Compilar", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
+                onClick = {
+                    val cmd = "gsc-tool -m disasm -g t6 -s pc $selectedTarget"
+                    viewModel.setTerminalCommand(cmd)
+                    viewModel.executeTerminalCommand(cmd)
+                }
+            ) {
+                Text("Desensamblar", fontSize = 11.sp)
+            }
+            OutlinedButton(
+                onClick = {
+                    val cmd = "inspect $selectedTarget"
+                    viewModel.setTerminalCommand(cmd)
+                    viewModel.executeTerminalCommand(cmd)
+                }
+            ) {
+                Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Inspeccionar", fontSize = 11.sp)
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = T6Colors.EditorBg,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .border(1.dp, T6Colors.Border, RoundedCornerShape(10.dp))
+        ) {
+            if (state.terminalLogs.isEmpty()) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "Terminal limpia. Escribe 'help' o sube un archivo .gsc.",
+                        color = T6Colors.TextMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(state.terminalLogs, key = { it.id }) { entry ->
+                        val tint = when (entry.kind) {
+                            TerminalLogKind.COMMAND -> T6Colors.AccentCyan
+                            TerminalLogKind.SUCCESS -> T6Colors.SuccessGreen
+                            TerminalLogKind.ERROR -> T6Colors.ErrorRed
+                            TerminalLogKind.INFO -> T6Colors.WarningAmber
+                            TerminalLogKind.OUTPUT -> T6Colors.TextPrimary
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = entry.text,
+                                color = tint,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = if (entry.kind == TerminalLogKind.COMMAND) FontWeight.Bold else FontWeight.Normal
+                            )
+                            val outBytes = entry.outputBytes
+                            val outName = entry.outputName
+                            if (outBytes != null && outName != null) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    val fileId = entry.targetFileId
+                                    if (fileId != null) {
+                                        Button(
+                                            onClick = {
+                                                viewModel.selectFile(fileId)
+                                                onOpenEditor()
+                                            },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = T6Colors.PrimaryOrange,
+                                                contentColor = Color.Black
+                                            )
+                                        ) {
+                                            Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Abrir en Editor", fontSize = 11.sp)
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (state.exportFolderUri == null) {
+                                                folderPickerLauncher.launch(null)
+                                            } else {
+                                                viewModel.saveTerminalOutputBytes(context, outName, outBytes)
+                                            }
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (state.exportFolderUri == null) "Elegir carpeta y guardar" else "Guardar $outName",
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = state.terminalCommand,
+                onValueChange = { viewModel.setTerminalCommand(it) },
+                placeholder = { Text("gsc-tool -m decomp -g t6 -s pc archivo.gsc", fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = { viewModel.executeTerminalCommand(state.terminalCommand) },
+                colors = ButtonDefaults.buttonColors(containerColor = T6Colors.SuccessGreen, contentColor = Color.Black)
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = "Ejecutar", modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun IconButtonCompact(onClick: () -> Unit) {
+    TextButton(onClick = onClick) {
+        Icon(
+            imageVector = Icons.Default.Delete,
+            contentDescription = "Limpiar terminal",
+            tint = T6Colors.TextMuted,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        Text("Limpiar", color = T6Colors.TextMuted, fontSize = 11.sp)
+    }
+}
+`,
+  },
+  {
     path: 'app/src/main/kotlin/com/t6gsc/studio/MainActivity.kt',
     category: 'UI Compose',
     description: 'Actividad principal Compose con navegación de 4 pestañas.',
@@ -3953,11 +4667,16 @@ import com.t6gsc.studio.ui.screens.CreditsScreen
 import com.t6gsc.studio.ui.screens.CustomCamosScreen
 import com.t6gsc.studio.ui.screens.EditorScreen
 import com.t6gsc.studio.ui.screens.TemplatesScreen
+import com.t6gsc.studio.ui.screens.TerminalScreen
 import com.t6gsc.studio.ui.screens.ValidatorScreen
 import com.t6gsc.studio.ui.theme.T6Colors
 import com.t6gsc.studio.ui.theme.T6GscStudioTheme
 import com.t6gsc.studio.ui.viewmodel.StudioTab
 import com.t6gsc.studio.ui.viewmodel.StudioViewModel
+
+private enum class TopOverlay {
+    NONE, TERMINAL, CREDITS
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -3975,7 +4694,7 @@ class MainActivity : ComponentActivity() {
 fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
     val state by studioViewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
-    var showCredits by remember { mutableStateOf(false) }
+    var activeOverlay by remember { mutableStateOf(TopOverlay.NONE) }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -3991,8 +4710,8 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    if (showCredits) {
-                        IconButton(onClick = { showCredits = false }) {
+                    if (activeOverlay != TopOverlay.NONE) {
+                        IconButton(onClick = { activeOverlay = TopOverlay.NONE }) {
                             Icon(
                                 imageVector = Icons.Default.ArrowBack,
                                 contentDescription = "Volver",
@@ -4003,26 +4722,55 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                 },
                 title = {
                     Text(
-                        text = if (showCredits) "Créditos · Libre Uso" else "T6 GSC Studio",
+                        text = when (activeOverlay) {
+                            TopOverlay.TERMINAL -> "Terminal gsc-tool"
+                            TopOverlay.CREDITS -> "Créditos · Libre Uso"
+                            TopOverlay.NONE -> "T6 GSC Studio"
+                        },
                         color = T6Colors.TextPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp
                     )
                 },
                 actions = {
-                    TextButton(onClick = { showCredits = !showCredits }) {
+                    TextButton(
+                        onClick = {
+                            activeOverlay = if (activeOverlay == TopOverlay.TERMINAL) TopOverlay.NONE else TopOverlay.TERMINAL
+                        }
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Code,
+                                contentDescription = "Terminal",
+                                tint = if (activeOverlay == TopOverlay.TERMINAL) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "Terminal",
+                                color = if (activeOverlay == TopOverlay.TERMINAL) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            activeOverlay = if (activeOverlay == TopOverlay.CREDITS) TopOverlay.NONE else TopOverlay.CREDITS
+                        }
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = Icons.Default.Info,
                                 contentDescription = "Créditos",
-                                tint = if (showCredits) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
-                                modifier = Modifier.size(18.dp)
+                                tint = if (activeOverlay == TopOverlay.CREDITS) T6Colors.PrimaryOrange else T6Colors.TextMuted,
+                                modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
                             Text(
-                                text = if (showCredits) "Cerrar" else "Créditos",
-                                color = if (showCredits) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
-                                fontSize = 12.sp,
+                                text = "Créditos",
+                                color = if (activeOverlay == TopOverlay.CREDITS) T6Colors.PrimaryOrange else T6Colors.TextMuted,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -4044,9 +4792,9 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                         StudioTab.TEMPLATES -> Icons.Default.DashboardCustomize
                     }
                     NavigationBarItem(
-                        selected = !showCredits && state.selectedTab == tab,
+                        selected = activeOverlay == TopOverlay.NONE && state.selectedTab == tab,
                         onClick = {
-                            showCredits = false
+                            activeOverlay = TopOverlay.NONE
                             studioViewModel.selectTab(tab)
                         },
                         icon = { Icon(icon, contentDescription = tab.title) },
@@ -4061,30 +4809,40 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            if (showCredits) {
-                CreditsScreen()
-            } else {
-                when (state.selectedTab) {
-                    StudioTab.EDITOR -> EditorScreen(
-                        state = state,
-                        viewModel = studioViewModel,
-                        onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
-                    )
-                    StudioTab.VALIDATOR -> ValidatorScreen(
-                        state = state,
-                        viewModel = studioViewModel
-                    )
-                    StudioTab.BUNDLER -> BundlerExportScreen(
-                        state = state,
-                        viewModel = studioViewModel
-                    )
-                    StudioTab.CAMOS -> CustomCamosScreen(
-                        state = state,
-                        viewModel = studioViewModel
-                    )
-                    StudioTab.TEMPLATES -> TemplatesScreen(
-                        viewModel = studioViewModel
-                    )
+            when (activeOverlay) {
+                TopOverlay.TERMINAL -> TerminalScreen(
+                    state = state,
+                    viewModel = studioViewModel,
+                    onOpenEditor = {
+                        activeOverlay = TopOverlay.NONE
+                        studioViewModel.selectTab(StudioTab.EDITOR)
+                    }
+                )
+                TopOverlay.CREDITS -> CreditsScreen()
+                TopOverlay.NONE -> {
+                    when (state.selectedTab) {
+                        StudioTab.EDITOR -> EditorScreen(
+                            state = state,
+                            viewModel = studioViewModel,
+                            onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
+                        )
+                        StudioTab.VALIDATOR -> ValidatorScreen(
+                            state = state,
+                            viewModel = studioViewModel
+                        )
+                        StudioTab.BUNDLER -> BundlerExportScreen(
+                            state = state,
+                            viewModel = studioViewModel,
+                            onOpenTerminal = { activeOverlay = TopOverlay.TERMINAL }
+                        )
+                        StudioTab.CAMOS -> CustomCamosScreen(
+                            state = state,
+                            viewModel = studioViewModel
+                        )
+                        StudioTab.TEMPLATES -> TemplatesScreen(
+                            viewModel = studioViewModel
+                        )
+                    }
                 }
             }
         }

@@ -7,6 +7,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import com.t6gsc.studio.data.export.ImportedSafScript
 import com.t6gsc.studio.data.export.SafExporter
+import com.t6gsc.studio.engine.gsc.binary.T6GscObjInspector
 import com.t6gsc.studio.data.model.GscFile
 import com.t6gsc.studio.data.model.GscProject
 import com.t6gsc.studio.data.model.T6ClientTarget
@@ -48,6 +49,19 @@ enum class StudioTab(val title: String) {
     TEMPLATES("Plantillas")
 }
 
+enum class TerminalLogKind {
+    COMMAND, INFO, SUCCESS, ERROR, OUTPUT
+}
+
+data class TerminalLogEntry(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val kind: TerminalLogKind,
+    val text: String,
+    val outputName: String? = null,
+    val outputBytes: ByteArray? = null,
+    val targetFileId: String? = null
+)
+
 data class StudioUiState(
     val selectedTab: StudioTab = StudioTab.EDITOR,
     val project: GscProject = T6MenuTemplates.multiplayerBaseTemplate().project,
@@ -77,6 +91,13 @@ data class StudioUiState(
     val camoAdjustments: CamoAdjustments = CamoAdjustments(),
     val camoPreviewArgb: IntArray = IntArray(0),
     val camoPreviewSize: Int = 256,
+    val terminalCommand: String = "gsc-tool -m decomp -g t6 -s pc main_menu.gsc",
+    val terminalLogs: List<TerminalLogEntry> = listOf(
+        TerminalLogEntry(
+            kind = TerminalLogKind.INFO,
+            text = "Terminal T6 GSC lista (${T6NativeCompiler.engineVersion()}). Escribe 'help' o sube un .gsc para ejecutar gsc-tool."
+        )
+    ),
     val statusMessage: String? = null
 ) {
     val activeFile: GscFile?
@@ -418,6 +439,347 @@ class StudioViewModel : ViewModel() {
                 it.copy(statusMessage = "Error al exportar ZIP maps/: ${err.localizedMessage ?: "desconocido"}")
             }
         }
+    }
+
+    // ==================== TERMINAL GSC-TOOL (SIN TERMUX) ====================
+
+    fun setTerminalCommand(cmd: String) {
+        _uiState.update { it.copy(terminalCommand = cmd) }
+    }
+
+    fun clearTerminalLogs() {
+        _uiState.update { it.copy(terminalLogs = emptyList()) }
+    }
+
+    fun importFileToTerminal(context: Context, uri: Uri) {
+        SafExporter.readMultipleGscFiles(context, listOf(uri)).onSuccess { list ->
+            val item = list.firstOrNull() ?: return@onSuccess
+            val newFile = GscFile(
+                name = item.name,
+                content = item.content,
+                isEntryPoint = false,
+                includeInBundle = true,
+                relativePath = item.relativePath
+            )
+            if (item.isCompiledBinary) {
+                rawBinaryCache[newFile.id] = item.rawBytes
+            }
+            val suggestedCmd = if (item.isCompiledBinary) {
+                "gsc-tool -m decomp -g t6 -s pc ${item.name}"
+            } else {
+                "gsc-tool -m comp -g t6 -s pc ${_uiState.value.project.gameMode.plutoniumSubfolder}/${item.name}"
+            }
+            _uiState.update { state ->
+                val remaining = state.project.files.filterNot { it.name.equals(item.name, ignoreCase = true) }
+                val updatedProject = state.project.copy(files = remaining + newFile)
+                state.copy(
+                    project = updatedProject,
+                    terminalCommand = suggestedCmd,
+                    terminalLogs = state.terminalLogs + TerminalLogEntry(
+                        kind = TerminalLogKind.INFO,
+                        text = "Archivo cargado en Terminal: ${item.name} (${item.rawBytes.size / 1024} KB)\n${item.summaryText}"
+                    )
+                )
+            }
+        }.onFailure { err ->
+            appendTerminalLog(
+                TerminalLogKind.ERROR,
+                "Error al subir archivo a Terminal: ${err.localizedMessage ?: "desconocido"}"
+            )
+        }
+    }
+
+    fun executeTerminalCommand(rawLine: String) {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) return
+        appendTerminalLog(TerminalLogKind.COMMAND, "$ $trimmed")
+
+        val tokens = tokenizeCommand(trimmed)
+        if (tokens.isEmpty()) return
+        val cmd = tokens[0].lowercase()
+
+        when (cmd) {
+            "clear", "cls" -> {
+                clearTerminalLogs()
+                return
+            }
+            "help", "?" -> {
+                appendTerminalLog(
+                    TerminalLogKind.INFO,
+                    """
+                        Comandos compatibles con Termux / xensik gsc-tool:
+                          gsc-tool -m decomp -g t6 -s pc <archivo.gsc>
+                          gsc-tool -m comp -g t6 -s pc <archivo.gsc>
+                          gsc-tool -m disasm -g t6 -s pc <archivo.gsc>
+                          inspect <archivo.gsc>
+                          ls | pwd | cat <archivo.gsc> | clear
+                    """.trimIndent()
+                )
+                return
+            }
+            "pwd" -> {
+                appendTerminalLog(TerminalLogKind.OUTPUT, "/workspace/${_uiState.value.project.gameMode.plutoniumSubfolder}")
+                return
+            }
+            "ls", "dir" -> {
+                val state = _uiState.value
+                val text = state.project.files.joinToString("\n") { f ->
+                    val bin = rawBinaryCache[f.id]
+                    val kindTag = if (bin != null) "${bin.size} B (binario)" else "${f.content.length} B (texto)"
+                    "- ${f.relativePath ?: f.name}   [$kindTag]"
+                }
+                appendTerminalLog(TerminalLogKind.OUTPUT, text)
+                return
+            }
+            "cat" -> {
+                val target = tokens.getOrNull(1)
+                if (target == null) {
+                    appendTerminalLog(TerminalLogKind.ERROR, "Uso: cat <archivo.gsc>")
+                    return
+                }
+                val file = findTerminalFile(target)
+                if (file == null) {
+                    appendTerminalLog(TerminalLogKind.ERROR, "Archivo no encontrado: $target")
+                    return
+                }
+                val preview = file.content.lineSequence().take(80).joinToString("\n")
+                appendTerminalLog(TerminalLogKind.OUTPUT, preview)
+                return
+            }
+            "inspect", "info" -> {
+                val target = tokens.getOrNull(1)
+                if (target == null) {
+                    appendTerminalLog(TerminalLogKind.ERROR, "Uso: inspect <archivo.gsc>")
+                    return
+                }
+                val file = findTerminalFile(target)
+                if (file == null) {
+                    appendTerminalLog(TerminalLogKind.ERROR, "Archivo no encontrado: $target")
+                    return
+                }
+                val bytes = rawBinaryCache[file.id] ?: file.content.toByteArray(Charsets.UTF_8)
+                val info = T6GscObjInspector.inspect(bytes, file.name)
+                val stringsLine = if (info.previewStrings.isNotEmpty()) {
+                    "\nStrings: ${info.previewStrings.joinToString(", ")}"
+                } else ""
+                appendTerminalLog(TerminalLogKind.INFO, "${info.summaryText}\nMagic: ${info.magicHex}$stringsLine")
+                return
+            }
+            "gsc-tool", "./gsc-tool", "t6-gsc-cli", "gsc" -> {
+                runGscToolCommand(tokens)
+                return
+            }
+            else -> {
+                appendTerminalLog(
+                    TerminalLogKind.ERROR,
+                    "Comando no reconocido: '${tokens[0]}'. Escribe 'help' para ver las opciones."
+                )
+            }
+        }
+    }
+
+    private fun runGscToolCommand(tokens: List<String>) {
+        var mode = ""
+        var inputArg = ""
+        var outputArg: String? = null
+        var isClient = false
+        var fixup = true
+        val positional = mutableListOf<String>()
+
+        var i = 1
+        while (i < tokens.size) {
+            val tk = tokens[i]
+            val lower = tk.lowercase()
+            when {
+                (lower == "-m" || lower == "--mode") && i + 1 < tokens.size -> mode = tokens[++i].lowercase()
+                (lower == "-g" || lower == "--game") && i + 1 < tokens.size -> i++
+                (lower == "-s" || lower == "--system") && i + 1 < tokens.size -> i++
+                (lower == "-i" || lower == "--input") && i + 1 < tokens.size -> inputArg = tokens[++i]
+                (lower == "-o" || lower == "--output") && i + 1 < tokens.size -> outputArg = tokens[++i]
+                lower == "--client" || lower == "-c" -> isClient = true
+                lower == "--nofixup" -> fixup = false
+                !tk.startsWith("-") -> positional.add(tk)
+            }
+            i++
+        }
+
+        val normalizedMode = when (mode) {
+            "comp", "compile" -> "comp"
+            "decomp", "decompile" -> "decomp"
+            "disasm", "disassemble" -> "disasm"
+            else -> {
+                appendTerminalLog(TerminalLogKind.ERROR, "Falta -m decomp | comp | disasm.")
+                return
+            }
+        }
+
+        val target = inputArg.ifEmpty { positional.firstOrNull().orEmpty() }
+        if (target.isEmpty()) {
+            appendTerminalLog(TerminalLogKind.ERROR, "Falta el archivo de entrada. Ej: gsc-tool -m $normalizedMode -g t6 -s pc mi_menu.gsc")
+            return
+        }
+
+        val file = findTerminalFile(target)
+        if (file == null) {
+            appendTerminalLog(TerminalLogKind.ERROR, "No se encontró '$target' en el proyecto. Súbelo arriba o revisa 'ls'.")
+            return
+        }
+
+        if (!T6NativeCompiler.isAvailable()) {
+            appendTerminalLog(
+                TerminalLogKind.ERROR,
+                "Compilador nativo no disponible en este build (${T6NativeCompiler.engineVersion()}). Compila el APK mediante GitHub Actions con NDK."
+            )
+            return
+        }
+
+        val state = _uiState.value
+        val clientFlag = isClient || target.contains(".csc", ignoreCase = true)
+
+        if (normalizedMode == "comp") {
+            if (rawBinaryCache[file.id] != null && file.content.startsWith("// Archivo binario compilado")) {
+                appendTerminalLog(TerminalLogKind.ERROR, "'${file.name}' ya es bytecode binario sin fuente editable.")
+                return
+            }
+            val scriptPath = if ('/' in target) target else "${state.project.gameMode.plutoniumSubfolder}/${file.name}"
+            T6NativeCompiler.compileToT6Bytecode(
+                scriptPath = scriptPath,
+                sourceCode = file.content,
+                gameMode = state.project.gameMode,
+                isClient = clientFlag,
+                projectFiles = buildVirtualProjectHeaders(state.project.files, state.project.gameMode)
+            ).onSuccess { compiled ->
+                val outName = outputArg ?: file.name
+                appendTerminalLog(
+                    kind = TerminalLogKind.SUCCESS,
+                    text = "Compilado OK (${compiled.size} B) -> $scriptPath",
+                    outputName = outName,
+                    outputBytes = compiled
+                )
+            }.onFailure { err ->
+                appendTerminalLog(
+                    TerminalLogKind.ERROR,
+                    "gsc-tool (compile) falló:\n${err.localizedMessage ?: "error desconocido"}"
+                )
+            }
+            return
+        }
+
+        val rawBytes = rawBinaryCache[file.id]
+        if (rawBytes == null) {
+            appendTerminalLog(
+                TerminalLogKind.ERROR,
+                "'${file.name}' es texto fuente, no bytecode compilado. Para compilar usa: gsc-tool -m comp -g t6 -s pc ${state.project.gameMode.plutoniumSubfolder}/${file.name}"
+            )
+            return
+        }
+
+        if (normalizedMode == "disasm") {
+            T6NativeCompiler.disassembleT6Bytecode(rawBytes, t6Fixup = fixup, isClient = clientFlag).onSuccess { asmText ->
+                val asmName = outputArg ?: (file.name.removeSuffix(".gsc") + ".gscasm")
+                val preview = asmText.lineSequence().take(80).joinToString("\n")
+                appendTerminalLog(
+                    kind = TerminalLogKind.SUCCESS,
+                    text = "Desensamblado OK (${asmText.length} B):\n$preview",
+                    outputName = asmName,
+                    outputBytes = asmText.toByteArray(Charsets.UTF_8)
+                )
+            }.onFailure { err ->
+                appendTerminalLog(TerminalLogKind.ERROR, "gsc-tool (disasm) falló:\n${err.localizedMessage ?: "error"}")
+            }
+            return
+        }
+
+        val info = T6GscObjInspector.inspect(rawBytes, file.name)
+        T6NativeCompiler.decompileT6Bytecode(rawBytes, t6Fixup = fixup, isClient = clientFlag).onSuccess { decoded ->
+            val outName = outputArg ?: "decomp_${file.name.trimStart('_')}"
+            val outFile = GscFile(name = outName, content = decoded, isEntryPoint = false, includeInBundle = true)
+            _uiState.update { cur ->
+                val kept = cur.project.files.filterNot { it.name.equals(outName, ignoreCase = true) }
+                cur.copy(project = cur.project.copy(files = kept + outFile))
+            }
+            val linesTotal = decoded.count { it == '\n' } + 1
+            val preview = decoded.lineSequence().take(45).joinToString("\n")
+            appendTerminalLog(
+                kind = TerminalLogKind.SUCCESS,
+                text = "Descompilado OK ($linesTotal líneas, ${decoded.length} B) -> $outName\n\n$preview",
+                outputName = outName,
+                outputBytes = decoded.toByteArray(Charsets.UTF_8),
+                targetFileId = outFile.id
+            )
+        }.onFailure { err ->
+            val gscStudioHint = if ((info.scriptName ?: "").contains("_imcsx_gsc_studio", ignoreCase = true) || info.csegSize == 0L) {
+                "\n\nDiagnóstico: ${info.summaryText}\nEste archivo fue compilado con GSC Studio (iMCSx) con CRC/cseg alterados o protección anti-descompilado."
+            } else ""
+            appendTerminalLog(
+                TerminalLogKind.ERROR,
+                "gsc-tool (decomp) devolvió error:\n${err.localizedMessage ?: "error desconocido"}$gscStudioHint"
+            )
+        }
+    }
+
+    fun saveTerminalOutputBytes(context: Context, fileName: String, bytes: ByteArray) {
+        val uri = _uiState.value.exportFolderUri
+        if (uri == null) {
+            _uiState.update { it.copy(statusMessage = "Primero selecciona una carpeta destino.") }
+            return
+        }
+        SafExporter.exportBinaryFile(context, uri, fileName, bytes).onSuccess { path ->
+            _uiState.update { it.copy(statusMessage = "Guardado desde Terminal: $path") }
+        }.onFailure { err ->
+            _uiState.update { it.copy(statusMessage = "Error al guardar: ${err.localizedMessage ?: "desconocido"}") }
+        }
+    }
+
+    private fun appendTerminalLog(
+        kind: TerminalLogKind,
+        text: String,
+        outputName: String? = null,
+        outputBytes: ByteArray? = null,
+        targetFileId: String? = null
+    ) {
+        _uiState.update { state ->
+            state.copy(
+                terminalLogs = state.terminalLogs + TerminalLogEntry(
+                    kind = kind,
+                    text = text,
+                    outputName = outputName,
+                    outputBytes = outputBytes,
+                    targetFileId = targetFileId
+                )
+            )
+        }
+    }
+
+    private fun findTerminalFile(rawTarget: String): GscFile? {
+        val clean = rawTarget.trim().replace('\\', '/').removePrefix("./").lowercase()
+        val base = clean.substringAfterLast('/')
+        val files = _uiState.value.project.files
+        return files.firstOrNull { (it.relativePath ?: "").lowercase() == clean }
+            ?: files.firstOrNull { it.name.lowercase() == clean }
+            ?: files.firstOrNull { it.name.lowercase() == base }
+    }
+
+    private fun tokenizeCommand(line: String): List<String> {
+        val tokens = mutableListOf<String>()
+        val sb = StringBuilder()
+        var quote: Char? = null
+        for (ch in line) {
+            if (quote != null) {
+                if (ch == quote) quote = null else sb.append(ch)
+            } else if (ch == '"' || ch == '\'') {
+                quote = ch
+            } else if (ch.isWhitespace()) {
+                if (sb.isNotEmpty()) {
+                    tokens.add(sb.toString())
+                    sb.clear()
+                }
+            } else {
+                sb.append(ch)
+            }
+        }
+        if (sb.isNotEmpty()) tokens.add(sb.toString())
+        return tokens
     }
 
     fun insertGeneratedOption(

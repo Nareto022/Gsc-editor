@@ -16,7 +16,8 @@ data class ImportedSafScript(
     val content: String,
     val rawBytes: ByteArray,
     val isCompiledBinary: Boolean,
-    val summaryText: String
+    val summaryText: String,
+    val errorMessage: String? = null
 )
 
 object SafExporter {
@@ -122,28 +123,38 @@ object SafExporter {
 
         val inspection = T6GscObjInspector.inspect(bytes, fileName)
         if (inspection.isCompiledBinary) {
+            var decompileError: String? = null
             val decompiledContent = if (T6NativeCompiler.isAvailable()) {
                 T6NativeCompiler.decompileT6Bytecode(
                     bytecode = bytes,
                     t6Fixup = true,
                     isClient = fileName.contains(".csc", ignoreCase = true)
-                ).getOrNull()?.let { decoded ->
-                    val headerComment = "// Descompilado con xensik/gsc-tool desde ${inspection.kind}" +
-                        (inspection.scriptName?.let { " ($it)" } ?: "") + "\n"
-                    headerComment + decoded
-                }
+                ).fold(
+                    onSuccess = { decoded ->
+                        val headerComment = "// Descompilado con xensik/gsc-tool desde ${inspection.kind}" +
+                            (inspection.scriptName?.let { " ($it)" } ?: "") + "\n"
+                        headerComment + decoded
+                    },
+                    onFailure = { err ->
+                        decompileError = err.localizedMessage ?: "Error al descompilar"
+                        null
+                    }
+                )
             } else {
+                decompileError = "Compilador nativo NDK no disponible"
                 null
             }
 
+            val detailLine = decompileError?.let { "// Detalle gsc-tool: $it\n" } ?: ""
             return ImportedSafScript(
                 name = fileName,
                 relativePath = relativePath,
                 content = decompiledContent
-                    ?: "// Archivo binario compilado (${bytes.size} B): ${relativePath ?: fileName}\n// ${inspection.summaryText}\n",
+                    ?: "// Archivo binario compilado (${bytes.size} B): ${relativePath ?: fileName}\n// ${inspection.summaryText}\n$detailLine",
                 rawBytes = bytes,
                 isCompiledBinary = true,
-                summaryText = inspection.summaryText
+                summaryText = inspection.summaryText,
+                errorMessage = decompileError
             )
         }
 

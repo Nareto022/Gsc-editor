@@ -124,22 +124,29 @@ async function startServer(): Promise<void> {
         args.push('--client');
       }
 
-      await execFileAsync(COMPILER_BIN, args, {
+      const { stdout, stderr } = await execFileAsync(COMPILER_BIN, args, {
         timeout: 15000,
         maxBuffer: 2 * 1024 * 1024,
       });
 
       const compiledBytes = await fs.promises.readFile(outputFile);
+      const cliOutput = [stdout, stderr]
+        .filter(Boolean)
+        .join('\n')
+        .replaceAll(workDir, '')
+        .trim();
       res.json({
         ok: true,
         scriptPath,
         byteLength: compiledBytes.length,
         bytecodeBase64: compiledBytes.toString('base64'),
+        cliOutput,
       });
     } catch (err) {
-      const errObj = err as { stderr?: string; message?: string };
-      const detail = (errObj.stderr || errObj.message || 'Error desconocido al compilar.')
-        .toString()
+      const errObj = err as { stdout?: string; stderr?: string; message?: string };
+      const detail = [errObj.stderr, errObj.stdout, errObj.message]
+        .filter(Boolean)
+        .join('\n')
         .replaceAll(workDir, '')
         .trim();
       res.status(422).json({
@@ -186,17 +193,23 @@ async function startServer(): Promise<void> {
       if (isClient) args.push('--client');
       if (!fixup) args.push('--nofixup');
 
-      await execFileAsync(COMPILER_BIN, args, {
+      const { stdout, stderr } = await execFileAsync(COMPILER_BIN, args, {
         timeout: 15000,
         maxBuffer: 2 * 1024 * 1024,
       });
 
       const sourceCode = await fs.promises.readFile(outputFile, 'utf8');
-      res.json({ ok: true, sourceCode });
+      const cliOutput = [stdout, stderr]
+        .filter(Boolean)
+        .join('\n')
+        .replaceAll(workDir, '')
+        .trim();
+      res.json({ ok: true, sourceCode, cliOutput });
     } catch (err) {
-      const errObj = err as { stderr?: string; message?: string };
-      const detail = (errObj.stderr || errObj.message || 'No se pudo descompilar el archivo T6.')
-        .toString()
+      const errObj = err as { stdout?: string; stderr?: string; message?: string };
+      const detail = [errObj.stderr, errObj.stdout, errObj.message]
+        .filter(Boolean)
+        .join('\n')
         .replaceAll(workDir, '')
         .trim();
       res.status(422).json({

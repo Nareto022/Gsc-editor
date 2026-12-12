@@ -48,11 +48,16 @@ import com.t6gsc.studio.ui.screens.CreditsScreen
 import com.t6gsc.studio.ui.screens.CustomCamosScreen
 import com.t6gsc.studio.ui.screens.EditorScreen
 import com.t6gsc.studio.ui.screens.TemplatesScreen
+import com.t6gsc.studio.ui.screens.TerminalScreen
 import com.t6gsc.studio.ui.screens.ValidatorScreen
 import com.t6gsc.studio.ui.theme.T6Colors
 import com.t6gsc.studio.ui.theme.T6GscStudioTheme
 import com.t6gsc.studio.ui.viewmodel.StudioTab
 import com.t6gsc.studio.ui.viewmodel.StudioViewModel
+
+private enum class TopOverlay {
+    NONE, TERMINAL, CREDITS
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,7 +75,7 @@ class MainActivity : ComponentActivity() {
 fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
     val state by studioViewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
-    var showCredits by remember { mutableStateOf(false) }
+    var activeOverlay by remember { mutableStateOf(TopOverlay.NONE) }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -86,8 +91,8 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    if (showCredits) {
-                        IconButton(onClick = { showCredits = false }) {
+                    if (activeOverlay != TopOverlay.NONE) {
+                        IconButton(onClick = { activeOverlay = TopOverlay.NONE }) {
                             Icon(
                                 imageVector = Icons.Default.ArrowBack,
                                 contentDescription = "Volver",
@@ -98,26 +103,55 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                 },
                 title = {
                     Text(
-                        text = if (showCredits) "Créditos · Libre Uso" else "T6 GSC Studio",
+                        text = when (activeOverlay) {
+                            TopOverlay.TERMINAL -> "Terminal gsc-tool"
+                            TopOverlay.CREDITS -> "Créditos · Libre Uso"
+                            TopOverlay.NONE -> "T6 GSC Studio"
+                        },
                         color = T6Colors.TextPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp
                     )
                 },
                 actions = {
-                    TextButton(onClick = { showCredits = !showCredits }) {
+                    TextButton(
+                        onClick = {
+                            activeOverlay = if (activeOverlay == TopOverlay.TERMINAL) TopOverlay.NONE else TopOverlay.TERMINAL
+                        }
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Code,
+                                contentDescription = "Terminal",
+                                tint = if (activeOverlay == TopOverlay.TERMINAL) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "Terminal",
+                                color = if (activeOverlay == TopOverlay.TERMINAL) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            activeOverlay = if (activeOverlay == TopOverlay.CREDITS) TopOverlay.NONE else TopOverlay.CREDITS
+                        }
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = Icons.Default.Info,
                                 contentDescription = "Créditos",
-                                tint = if (showCredits) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
-                                modifier = Modifier.size(18.dp)
+                                tint = if (activeOverlay == TopOverlay.CREDITS) T6Colors.PrimaryOrange else T6Colors.TextMuted,
+                                modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
                             Text(
-                                text = if (showCredits) "Cerrar" else "Créditos",
-                                color = if (showCredits) T6Colors.PrimaryOrange else T6Colors.AccentCyan,
-                                fontSize = 12.sp,
+                                text = "Créditos",
+                                color = if (activeOverlay == TopOverlay.CREDITS) T6Colors.PrimaryOrange else T6Colors.TextMuted,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -139,9 +173,9 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                         StudioTab.TEMPLATES -> Icons.Default.DashboardCustomize
                     }
                     NavigationBarItem(
-                        selected = !showCredits && state.selectedTab == tab,
+                        selected = activeOverlay == TopOverlay.NONE && state.selectedTab == tab,
                         onClick = {
-                            showCredits = false
+                            activeOverlay = TopOverlay.NONE
                             studioViewModel.selectTab(tab)
                         },
                         icon = { Icon(icon, contentDescription = tab.title) },
@@ -156,30 +190,40 @@ fun T6GscStudioApp(studioViewModel: StudioViewModel = viewModel()) {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            if (showCredits) {
-                CreditsScreen()
-            } else {
-                when (state.selectedTab) {
-                    StudioTab.EDITOR -> EditorScreen(
-                        state = state,
-                        viewModel = studioViewModel,
-                        onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
-                    )
-                    StudioTab.VALIDATOR -> ValidatorScreen(
-                        state = state,
-                        viewModel = studioViewModel
-                    )
-                    StudioTab.BUNDLER -> BundlerExportScreen(
-                        state = state,
-                        viewModel = studioViewModel
-                    )
-                    StudioTab.CAMOS -> CustomCamosScreen(
-                        state = state,
-                        viewModel = studioViewModel
-                    )
-                    StudioTab.TEMPLATES -> TemplatesScreen(
-                        viewModel = studioViewModel
-                    )
+            when (activeOverlay) {
+                TopOverlay.TERMINAL -> TerminalScreen(
+                    state = state,
+                    viewModel = studioViewModel,
+                    onOpenEditor = {
+                        activeOverlay = TopOverlay.NONE
+                        studioViewModel.selectTab(StudioTab.EDITOR)
+                    }
+                )
+                TopOverlay.CREDITS -> CreditsScreen()
+                TopOverlay.NONE -> {
+                    when (state.selectedTab) {
+                        StudioTab.EDITOR -> EditorScreen(
+                            state = state,
+                            viewModel = studioViewModel,
+                            onOpenValidator = { studioViewModel.selectTab(StudioTab.VALIDATOR) }
+                        )
+                        StudioTab.VALIDATOR -> ValidatorScreen(
+                            state = state,
+                            viewModel = studioViewModel
+                        )
+                        StudioTab.BUNDLER -> BundlerExportScreen(
+                            state = state,
+                            viewModel = studioViewModel,
+                            onOpenTerminal = { activeOverlay = TopOverlay.TERMINAL }
+                        )
+                        StudioTab.CAMOS -> CustomCamosScreen(
+                            state = state,
+                            viewModel = studioViewModel
+                        )
+                        StudioTab.TEMPLATES -> TemplatesScreen(
+                            viewModel = studioViewModel
+                        )
+                    }
                 }
             }
         }

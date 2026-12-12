@@ -6,6 +6,7 @@ import { TemplatesPanel } from './components/TemplatesPanel';
 import { AndroidGitHubPanel } from './components/AndroidGitHubPanel';
 import { CustomCamoPanel } from './components/CustomCamoPanel';
 import { CreditsPanel } from './components/CreditsPanel';
+import { TerminalPanel } from './components/TerminalPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { validateGscProject, type GscValidationReport, type ValidationIssue } from './engine/gsc/validator';
@@ -24,7 +25,7 @@ import {
 import { createZipBlob } from './utils/zipBuilder';
 import { isProtectedT6BaseScript } from './engine/gsc/t6Registry';
 
-type WorkspaceTab = 'EDITOR' | 'VALIDATOR' | 'BUNDLER' | 'TEMPLATES' | 'CAMOS' | 'ANDROID' | 'CREDITS';
+type WorkspaceTab = 'EDITOR' | 'VALIDATOR' | 'BUNDLER' | 'TERMINAL' | 'TEMPLATES' | 'CAMOS' | 'ANDROID' | 'CREDITS';
 
 const STORAGE_KEY = 't6_gsc_studio_project_v1';
 
@@ -261,8 +262,13 @@ export default function App() {
     setCompileError(null);
   };
 
-  const decompileBinaryOnServer = async (rawName: string, bytes: Uint8Array): Promise<string | null> => {
-    if (!compilerAvailable) return null;
+  const decompileBinaryOnServer = async (
+    rawName: string,
+    bytes: Uint8Array
+  ): Promise<{ sourceCode: string | null; error?: string }> => {
+    if (!compilerAvailable) {
+      return { sourceCode: null, error: 'Motor gsc-tool no disponible en este entorno.' };
+    }
     try {
       const res = await fetch('/api/decompile-gsc', {
         method: 'POST',
@@ -273,25 +279,42 @@ export default function App() {
           fixup: true,
         }),
       });
-      const data = (await res.json()) as { ok?: boolean; sourceCode?: string };
-      return res.ok && data.ok && data.sourceCode ? data.sourceCode : null;
+      const data = (await res.json()) as { ok?: boolean; sourceCode?: string; error?: string };
+      if (res.ok && data.ok && data.sourceCode) {
+        return { sourceCode: data.sourceCode };
+      }
+      return { sourceCode: null, error: data.error || 'Error desconocido al descompilar.' };
     } catch {
-      return null;
+      return { sourceCode: null, error: 'Sin conexión con /api/decompile-gsc.' };
     }
   };
 
   const handleImportBinary = async (rawName: string, bytes: Uint8Array, summaryText: string) => {
+    const normalizedName = normalizeImportedScriptName(rawName);
+    const id = `bin_${Date.now()}`;
+    setRawBinaryCache((prev) => ({ ...prev, [id]: bytes }));
+
     if (!compilerAvailable) {
       setToast(summaryText);
       return;
     }
     setToast(`Descompilando binario '${rawName}' con xensik/gsc-tool...`);
-    const sourceCode = await decompileBinaryOnServer(rawName, bytes);
-    if (!sourceCode) {
-      setToast(summaryText);
+    const result = await decompileBinaryOnServer(rawName, bytes);
+    if (!result.sourceCode) {
+      const fallback: GscFile = {
+        id,
+        name: normalizedName,
+        content: `// Archivo binario compilado (${bytes.length} B): ${normalizedName}\n// ${summaryText}\n// Detalle gsc-tool: ${result.error ?? 'Error al descompilar'}\n`,
+        isEntryPoint: true,
+        includeInBundle: true,
+      };
+      setProject((prev) => ({ ...prev, files: [fallback] }));
+      setDebouncedProject((prev) => ({ ...prev, files: [fallback] }));
+      setActiveFileId(fallback.id);
+      setToast(`No se pudo descompilar '${normalizedName}': ${result.error ?? summaryText}`);
       return;
     }
-    handleImportFile(rawName, sourceCode, undefined, true);
+    handleImportFile(rawName, result.sourceCode, undefined, true);
   };
 
   const handleImportBatch = async (items: ImportedBatchItem[], sourceLabel: string) => {
@@ -312,15 +335,15 @@ export default function App() {
 
       if (item.isCompiledBinary) {
         nextBinaryCache[id] = item.bytes;
-        const decodedSource = await decompileBinaryOnServer(cleanName, item.bytes);
-        if (decodedSource) decompiledCount++;
+        const result = await decompileBinaryOnServer(cleanName, item.bytes);
+        if (result.sourceCode) decompiledCount++;
         newFiles.push({
           id,
           name: cleanName,
           relativePath: relPath,
           content:
-            decodedSource ??
-            `// Archivo binario compilado (${item.bytes.length} B): ${relPath || cleanName}\n// ${item.summaryText}\n`,
+            result.sourceCode ??
+            `// Archivo binario compilado (${item.bytes.length} B): ${relPath || cleanName}\n// ${item.summaryText}\n// Detalle gsc-tool: ${result.error ?? 'No descompilable'}\n`,
           isEntryPoint: idx === 0,
           includeInBundle: true,
         });
@@ -801,6 +824,7 @@ Script principal: ${scriptPath}
     { id: 'EDITOR', label: 'Editor' },
     { id: 'VALIDATOR', label: 'Validador' },
     { id: 'BUNDLER', label: 'Compilar / Empaquetar' },
+    { id: 'TERMINAL', label: 'Terminal' },
     { id: 'CAMOS', label: 'Camos' },
     { id: 'TEMPLATES', label: 'Plantillas' },
     { id: 'ANDROID', label: 'Android APK' },
@@ -944,6 +968,77 @@ Script principal: ${scriptPath}
             onDownloadFile={handleDownloadBundledGsc}
             onDownloadAsm={handleDownloadGscAsm}
             onDownloadModZip={handleDownloadModZip}
+            onOpenTerminal={() => setActiveTab('TERMINAL')}
+          />
+        )}
+
+        {activeTab === 'TERMINAL' && (
+          <TerminalPanel
+            files={project.files}
+            gameMode={project.gameMode}
+            rawBinaryCache={rawBinaryCache}
+            compilerAvailable={compilerAvailable}
+            compilerEngine={compilerEngine}
+            onRegisterUploadedFile={(rawName, bytes, isBinary, summaryText, decodedText) => {
+              const normalizedName = normalizeImportedScriptName(rawName);
+              const existing = project.files.find(
+                (f) => f.name.toLowerCase() === normalizedName.toLowerCase()
+              );
+              const fileId = existing?.id ?? `term_file_${Date.now()}`;
+              const content = isBinary
+                ? `// Archivo binario compilado (${bytes.length} B): ${normalizedName}\n// ${summaryText}\n`
+                : decodedText ?? '';
+              if (isBinary) {
+                setRawBinaryCache((prev) => ({ ...prev, [fileId]: bytes }));
+              }
+              setProject((prev) => {
+                const existsInList = prev.files.some((f) => f.id === fileId);
+                const nextFiles = existsInList
+                  ? prev.files.map((f) => (f.id === fileId ? { ...f, content } : f))
+                  : [
+                      ...prev.files,
+                      {
+                        id: fileId,
+                        name: normalizedName,
+                        content,
+                        isEntryPoint: false,
+                        includeInBundle: true,
+                      },
+                    ];
+                return { ...prev, files: nextFiles };
+              });
+              return { fileId, normalizedName };
+            }}
+            onSaveDecompiledFile={(rawName, sourceCode) => {
+              const normalizedName = normalizeImportedScriptName(rawName);
+              const existing = project.files.find(
+                (f) => f.name.toLowerCase() === normalizedName.toLowerCase()
+              );
+              const fileId = existing?.id ?? `decomp_${Date.now()}`;
+              setProject((prev) => {
+                const existsInList = prev.files.some((f) => f.id === fileId);
+                const nextFiles = existsInList
+                  ? prev.files.map((f) => (f.id === fileId ? { ...f, content: sourceCode } : f))
+                  : [
+                      ...prev.files,
+                      {
+                        id: fileId,
+                        name: normalizedName,
+                        content: sourceCode,
+                        isEntryPoint: false,
+                        includeInBundle: true,
+                      },
+                    ];
+                return { ...prev, files: nextFiles };
+              });
+              return fileId;
+            }}
+            onOpenInEditor={(fileId) => {
+              setActiveFileId(fileId);
+              setCursorPos(0);
+              setActiveTab('EDITOR');
+            }}
+            onNotify={setToast}
           />
         )}
 

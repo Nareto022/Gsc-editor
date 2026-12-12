@@ -64,6 +64,7 @@ interface BundlerPanelProps {
   onDownloadFile: () => void;
   onDownloadAsm: () => void;
   onDownloadModZip: () => void;
+  onOpenTerminal?: () => void;
 }
 
 const MAX_PREVIEW_LINES = 1200;
@@ -110,6 +111,7 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
   onDownloadFile,
   onDownloadAsm,
   onDownloadModZip,
+  onOpenTerminal,
 }) => {
   const [copied, setCopied] = React.useState(false);
   const [copiedCmd, setCopiedCmd] = React.useState(false);
@@ -546,14 +548,25 @@ export const BundlerPanel: React.FC<BundlerPanelProps> = ({
                 </p>
                 <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#111827] border border-[#374151] rounded font-mono text-[11px] text-[#38BDF8]">
                   <span className="truncate">{termuxCompileCmd}</span>
-                  <button
-                    type="button"
-                    onClick={handleCopyCmd}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] rounded shrink-0 cursor-pointer"
-                  >
-                    {copiedCmd ? <Check className="w-3 h-3 text-[#16A34A]" /> : <Copy className="w-3 h-3" />}
-                    {copiedCmd ? 'Copiado' : 'Copiar'}
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {onOpenTerminal && (
+                      <button
+                        type="button"
+                        onClick={onOpenTerminal}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#0B0F17] bg-[#38BDF8] hover:bg-[#0EA5E9] font-sans font-semibold rounded cursor-pointer"
+                      >
+                        Abrir Terminal
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleCopyCmd}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#E5E7EB] bg-[#1F2937] hover:bg-[#374151] rounded cursor-pointer"
+                    >
+                      {copiedCmd ? <Check className="w-3 h-3 text-[#16A34A]" /> : <Copy className="w-3 h-3" />}
+                      {copiedCmd ? 'Copiado' : 'Copiar'}
+                    </button>
+                  </div>
                 </div>
               </div>
             )}

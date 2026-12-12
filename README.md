@@ -49,15 +49,17 @@
 ### Versión Web / PWA
 Requisitos: **Node.js 20+** (opcional `gsc-tool` compilado en `tools/t6-compiler/t6-gsc-cli` para compilación/descompilación en servidor).
 
-    # Instalar dependencias
-    npm install
+```bash
+# Instalar dependencias
+npm install
 
-    # Ejecutar en modo desarrollo (puerto 3000)
-    npm run dev
+# Ejecutar en modo desarrollo (puerto 3000)
+npm run dev
 
-    # Compilar para producción
-    npm run build
-    npm start
+# Compilar para producción
+npm run build
+npm start
+```
 
 ### App Android (Jetpack Compose + NDK)
 El repositorio incluye el proyecto Android completo en `app/` y un workflow automático de **GitHub Actions** (`.github/workflows/build-apk.yml`) que:
@@ -77,4 +79,4 @@ También puedes descargar todo el proyecto Android directamente desde la pestañ
   - **xensik / gsc-tool** — Compilador, descompilador y desensamblador de bytecode `GSC_OBJ v6` (GNU GPLv3).
   - **GSC Studio (iMCSx)** — Referencia clásica de edición GSC y estructura por carpeta `maps/` para Black Ops 2.
   - **Plutonium Camos** — Referencia del flujo de diseño de camuflajes y estructura `.iwi` v27 multi-capa.
-  - **Plutonium T6 & T6Requiem 2.4.1** — Soporte de rutas de carga `scripts/mp`, `scripts/zm` e `images/`.￼Enter
+  - **Plutonium T6 & T6Requiem 2.4.1** — Soporte de rutas de carga `scripts/mp`, `scripts/zm` e `images/`.

@@ -63,7 +63,8 @@ import com.t6gsc.studio.ui.viewmodel.StudioViewModel
 @Composable
 fun BundlerExportScreen(
     state: StudioUiState,
-    viewModel: StudioViewModel
+    viewModel: StudioViewModel,
+    onOpenTerminal: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -462,6 +463,15 @@ fun BundlerExportScreen(
                                     fontSize = 11.sp,
                                     modifier = Modifier.weight(1f)
                                 )
+                                Button(
+                                    onClick = onOpenTerminal,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = T6Colors.AccentCyan,
+                                        contentColor = Color.Black
+                                    )
+                                ) {
+                                    Text("Terminal", fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                }
                                 IconButton(
                                     onClick = { clipboard.setText(AnnotatedString(termuxCmd)) },
                                     modifier = Modifier.size(28.dp)
